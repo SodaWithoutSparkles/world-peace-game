@@ -1,0 +1,61 @@
+<!doctype html><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1"><title>天下太平 · Ink Battle</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#e4e1da;color:#292c35;font:15px Arial;display:grid;place-content:center;min-height:100vh}main{width:min(93vw,1250px);padding:25px 0}header,footer,div{display:flex;align-items:center;gap:16px;flex-wrap:wrap}header,footer{justify-content:space-between}header{margin-bottom:26px}footer{margin-top:24px;font:13px monospace}button{font:bold 14px Arial;border:1px solid #bbb9b1;background:#f8f7f2;color:inherit;border-radius:9px;padding:12px 17px;cursor:pointer}button:hover{transform:translateY(-2px)}#roll{background:#262a32;color:white;border-color:#262a32}input{accent-color:#282c36;width:110px}section{position:relative;background:#fffef6;box-shadow:0 3px 5px #39281526,0 14px 32px #39281518}section:before,section:after{content:'';position:absolute;width:10%;height:5%;background:#dfcca3ac;top:-1%;left:-2%;transform:rotate(-26deg);z-index:1}section:after{inset:auto -2% -1% auto}svg{display:block}#board{width:100%}b{font-size:14px}i{display:inline-block;width:12px;height:12px;border-radius:50%;margin-right:8px;background:currentColor} @media(max-width:720px){div{gap:8px}header{gap:12px}section{overflow:auto}#board{min-width:760px}button{padding:10px}input{width:85px}}
+</style>
+<main><header><svg width="176" height="52" viewBox="0 0 176 52" stroke="#212531" stroke-width="3.6" fill="none" stroke-linecap="round"><path d="M9 10L34 8M4 23L38 20M22 10Q23 35 4 43M22 23L38 41M48 11L82 8M63 11L62 43M67 20L79 29M92 19L125 15M110 6Q109 34 90 43M109 18L126 41M105 34L110 40M137 10L170 7M154 10L153 43M139 16L144 23M168 14L162 22M134 30L173 27"/><path stroke="#ce4235" stroke-width="2" d="M7 50Q90 44 169 48"/></svg><div><b>Wobble</b><input aria-label=Wobble type=range min=0 max=25 value=10 id=w><button id=sheet>Sprite sheet</button><button id=roll>↻ &nbsp; Redraw</button></div></header>
+<section><svg id=board xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 600"></svg></section>
+<footer><span style="color:#204ca2"><i></i>Blue ballpoint</span><span style="color:#bd382e"><i></i>Red ballpoint</span><button id=save>↓ &nbsp; Save SVG</button></footer></main>
+<script>
+let seed=73,grid=false
+function render(){
+let n=seed,r=(a=1)=>(n=n*16807%2147483647)/2147483647*a,j=a=>r(2*a)-a,k=w.value/10,s='<defs><pattern id="graph" width="24" height="24" patternUnits="userSpaceOnUse"><rect width="24" height="24" fill="#fffef6"/><path d="M0 24V0H24" stroke="#c5d9e6" fill="none"/></pattern></defs><rect width="1200" height="600" fill="url(#graph)"/><g fill="none" stroke-linejoin="round" stroke-linecap="round">'
+function group(x,y,a=0,z=1,m=1,c='inherit'){s+='<g stroke="'+c+'" transform="translate('+x+' '+y+') rotate('+a+') scale('+z*m+' '+z+')">'}
+function end(){s+='</g>'}
+function line(p,t=2.25,f='none'){
+let [x,y,...q]=p,d='M'+(x+j(k))+' '+(y+j(k))
+while(q.length){let a=q.shift(),b=q.shift(),v=Math.hypot(a-x,b-y)/24+.4;d+=' Q'+[(x+a)/2+j(v)*k,(y+b)/2+j(v)*k,a+j(k),b+j(k)].join(' ');x=a;y=b}
+s+='<path d="'+d+'" fill="'+f+'" stroke-width="'+(t+j(.28))+'"/>'
+}
+const paper='#fffef6',ink='currentColor',L=(...a)=>line(a),thin=(...a)=>line(a,1.2)
+function oval(x,y,a,b=a,t=2,f='none'){let p=[];for(let i=0;i<=24;i++)p.push(x+a*Math.cos(i*.27),y+b*Math.sin(i*.27));line(p,t,f)}
+function star(x,y,a,N=5){let p=[];for(let i=0;i<=2*N;i++){let h=i*Math.PI/N-1.57,l=i%2?a*.43:a;p.push(x+l*Math.cos(h),y+l*Math.sin(h))}line(p,2)}
+function shade(x,y,count,h){for(let i=0;i<count;i++)thin(x+i*3,y,x+i*3-h*.5,y+h+j(1))}
+function ground(a,y){L(-a,y,a,y);for(let i=0;i<12;i++){let x=j(a),b=y+r(7);thin(x,b,x+r(18),b+j(1))}}
+function gun(v){
+ground(49,31);let a=42+r(12),b=11+r(3)
+L(-44,25,-20,1,17,4,33,24,-44,26);shade(-30,18,20,6)
+group(-6,-6,-12-r(21))
+if(v==1){a=34;b=17}
+if(v==2){L(-10,-10,2,-24,a-8,-23,a-8,-14);shade(7,-20,11,6)}
+line([-26,0,-23,-b,-13,-b-3,a,-b+3,a,b-4,-15,b+3,-24,b,-26,0],2.6,paper)
+shade(-15,b-4,14,5);L(a-6,-b,a+4,-b,a+4,b,a-6,b,a-6,-b);thin(-16,-b,-16,b);thin(-9,-b+3,24,-b+5);end()
+for(let x of v==1?[-19,15]:[-5]){let h=v==1?12:17;oval(x,30-h,h,h,2.6,paper);oval(x,30-h,h-4,h-4,1.4);for(let i=0;i<8;i++)thin(x,30-h,x+Math.cos(i*.785)*(h-4),30-h+Math.sin(i*.785)*(h-4));oval(x,30-h,3)}
+if(v==0)for(let i=0;i<3;i++)L(58+i*2,-28-i*8,68+i*3,-27-i*11)
+}
+function shield(v){for(let a of [1,.8]){group(0,0,0,a);L(0,-40,16,-32,34,-30,31,1,22,20,0,40,-22,21,-32,2,-34,-29,-14,-33,0,-40);end()}shade(-25,-21,4,19);if(v==0)star(0,-3,17);else if(v==1)L(3,-21,-12,2,0,0,-4,18,13,-6,3,-5,3,-21);else{L(-16,-4,16,-4);L(0,-20,0,16)}}
+function castle(v){ground(73,55);L(-28,32,-28,-44,-18,-44,-18,-34,-7,-34,-7,-46,6,-46,6,-34,18,-34,18,-44,28,-44,28,32);L(0,-44,0,-94,-38,-85,0,-75);shade(-20,-86,7,6);for(let x of [-14,10]){L(x,-9,x,-22,x+6,-22,x+6,-9,x,-9);shade(x+3,-21,2,12)}
+for(let x of [-63,32]){group(x,0);L(0,55,0,-8,32,-8,32,55);if(v)L(-5,-9,16,-44,37,-9,-5,-9);else L(0,-8,-2,-22,6,-22,6,-15,12,-15,12,-22,21,-22,21,-15,26,-15,26,-22,34,-22,33,-8);shade(6,-5,9,9);L(13,28,13,13,19,13,19,28,13,28);thin(4,40,15,40,15,46,26,46);end()}
+L(-31,6,32,6);shade(-26,7,19,6);L(-16,54,-16,32,-11,24,0,21,11,24,16,33,16,55);for(let i=-11;i<=12;i+=5)thin(i,28,i,54)}
+function bomb(){L(-6,-20,-6,-29,7,-29,7,-21);L(0,-30,6,-42,17,-39,24,-47);star(24,-47,9);oval(0,0,23);shade(-11,-12,10,23);shade(4,-16,6,29);ground(29,24)}
+function wall(){for(let i=0;i<3;i++)for(let x=-40;x<38;x+=28){let a=x+i%2*9,b=i*16-22;L(a,b,a+27,b,a+27,b+16,a,b+16,a,b);shade(a+4,b+11,7,4)}ground(49,27)}
+function burst(){star(0,0,59,11);star(0,0,30,8);for(let i=0;i<17;i++){group(0,0,i*21);thin(60,0,70+r(18),0);end()}}
+for(let side of [0,1]){
+let c=side?'#ba352d':'#214ca1'
+s+='<g color="'+c+'">';group(side?1200:0,0,0,1,side?-1:1,c)
+function draw(fn,x,y,v,z=1){group(x+j(4),y+j(5),j(6),z);fn(v);end()}
+if(grid){[gun,shield,castle,wall,bomb].forEach((fn,i)=>{for(let h=0;h<3;h++)draw(fn,102+h*197,68+i*117,h,i==2?.66:1.13)})}
+else{
+draw(castle,134,315,side,1.44)
+draw(gun,132,113,side,1.1);draw(gun,349,169,2-side,1.18);draw(gun,405,331,side,1.36);draw(gun,197,501,2-side,1.25);draw(gun,475,513,1+side,1)
+draw(shield,286,268,side);draw(shield,461,87,2-side,.86);draw(shield,323,470,1-side,1.06)
+draw(wall,276,86);draw(wall,365,side?404:410,.0,.79);draw(wall,108,414,0,.77);draw(bomb,75,516,0,.78);draw(bomb,494,225,0,.72)
+for(let i=0;i<16;i++){let t=i/16,x=423+t*305,y=137-275*t*(1-t);thin(x,y,x+9,y+(2*t-1)*8)}
+L(703,118,727,139,722,111)
+for(let [x,y] of [[220,174],[526,395],[404,230],[47,67]])draw(star.bind(null,0,0,11),x,y)
+for(let i=0;i<5;i++)thin(503+i*6,149,506+i*6,166);L(500,163,535,151)
+}
+end();end()}
+if(!grid){group(600,299,6,1,1,'#33313b');burst();for(let t of [1,-1])for(let i=0;i<11;i++)thin(j(2),t*(99+i*10),j(2),t*(104+i*10));end()}
+board.innerHTML=s+'</g>'}
+w.oninput=render;roll.onclick=()=>{seed++;render()};sheet.onclick=()=>{grid=!grid;sheet.textContent=grid?'Battlefield':'Sprite sheet';render()};save.onclick=()=>{let a=document.createElement('a');a.href=URL.createObjectURL(new Blob([board.outerHTML],{type:'image/svg+xml'}));a.download='ink-'+seed+'.svg';a.click()};render()
+</script>
