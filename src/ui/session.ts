@@ -1,0 +1,286 @@
+import { createInitialGameState } from '../game/engine.ts';
+import { GameRuleError, type PlayerId } from '../game/types.ts';
+import type { RuleErrorCode } from '../i18n/messages.ts';
+import { buildInviteUrl, generateInviteQrSvg } from '../net/invite.ts';
+import { NetworkManager } from '../net/manager.ts';
+import { SyncController } from '../net/sync.ts';
+import type { TransportStatus } from '../net/types.ts';
+import {
+  classifyErrorCode,
+  clearRoomPendingRps,
+  loadOrCreateClientId,
+  loadPendingRps,
+  loadStoredRole,
+  loadStoredStarted,
+  resolveConfiguredNetworkSettings,
+  savePendingRps,
+  saveStoredRole,
+  saveStoredStarted,
+  type PendingRpsSecret,
+} from './storage.ts';
+import { DISCONNECT_TIMEOUT_MS, TIP_ROTATE_MS } from './timers.ts';
+
+export interface RoomSession {
+  roomId: string;
+  roomSecret: string;
+  inviteUrl: string;
+  qrSvg: string;
+  network: NetworkManager;
+  sync: SyncController;
+  transportStatus: TransportStatus;
+  webrtcTimeoutMs: number;
+  freshHost: boolean;
+  rejoining: boolean;
+  started: boolean;
+  connectMethod: 'WebRTC' | 'MQTT' | null;
+  connectDeadlineMs: number | null;
+  connectWaitingPeer: boolean;
+  connectTimedOut: boolean;
+  offlineDeadlineMs: number | null;
+  offlineTimedOut: boolean;
+  rpsTimerKey: string;
+  rpsDeadlineMs: number | null;
+  rpsForfeitInFlight: boolean;
+  tipIndex: number;
+  tipNextAtMs: number;
+  greetedPeers: Set<string>;
+  syncReconciling: boolean;
+  stateHash: string;
+  commitInFlight: boolean;
+  revealInFlight: boolean;
+  pendingRps: PendingRpsSecret | null;
+}
+
+export interface CreateRoomSessionOptions {
+  roomId: string;
+  roomSecret: string;
+  forcedRole?: PlayerId;
+  freshHost: boolean;
+  webrtcTimeoutDraft: string;
+  mqttBrokersDraft: string;
+  mqttConnectTimeoutMs: number;
+  tipCount: number;
+  isActive: (candidate: RoomSession) => boolean;
+  onRender: () => void;
+  onAutoReveal: (candidate: RoomSession) => void;
+  onResetSelection: () => void;
+  onMatchReset: () => void;
+  onPeerJoinedRoom: () => void;
+  onError: (code: RuleErrorCode) => void;
+  onClearError: () => void;
+  onLastError: (message: string) => void;
+}
+
+export async function createRoomSession(opts: CreateRoomSessionOptions): Promise<RoomSession> {
+  const { roomId, roomSecret, freshHost, mqttConnectTimeoutMs } = opts;
+  const storedRole = opts.forcedRole ?? loadStoredRole(roomId);
+  const localRole: PlayerId = storedRole ?? 'P2';
+  saveStoredRole(roomId, localRole);
+
+  const clientId = loadOrCreateClientId(roomId);
+  const baseUrl =
+    typeof window !== 'undefined'
+      ? `${window.location.origin}${window.location.pathname}${window.location.search}`
+      : 'http://localhost/';
+  const inviteUrl = buildInviteUrl(baseUrl, roomId, roomSecret);
+
+  if (typeof window !== 'undefined') {
+    const targetHash = `#room=${encodeURIComponent(roomId)}&k=${encodeURIComponent(roomSecret)}`;
+    if (window.location.hash !== targetHash) {
+      window.history.replaceState(
+        null,
+        '',
+        `${window.location.pathname}${window.location.search}${targetHash}`,
+      );
+    }
+  }
+
+  let qrSvg = '';
+  try {
+    qrSvg = await generateInviteQrSvg(inviteUrl);
+  } catch {
+    qrSvg = '';
+  }
+
+  const netOpts = resolveConfiguredNetworkSettings(opts.webrtcTimeoutDraft, opts.mqttBrokersDraft);
+  const initialState = createInitialGameState(roomId);
+
+  // Late-bound reference filled synchronously below before any callback fires.
+  let activeSession!: RoomSession;
+
+  const network = new NetworkManager({
+    roomId,
+    roomSecret,
+    webrtcTimeoutMs: netOpts.webrtcTimeoutMs,
+    mqttConnectTimeoutMs,
+    mqttBrokers: netOpts.mqttBrokers,
+    clientId,
+  });
+
+  const sync = new SyncController({
+    initialState,
+    localRole,
+    localClientId: clientId,
+    sendMessage: (msg) => network.send(msg),
+    onRematchChange: () => {
+      if (opts.isActive(activeSession)) opts.onRender();
+    },
+    onStateChange: (nextState, nextHash) => {
+      if (!opts.isActive(activeSession)) return;
+      if (
+        nextState.round === 1 &&
+        nextState.phase === 'rps_commit' &&
+        !nextState.commits.P1 &&
+        !nextState.commits.P2
+      ) {
+        activeSession.pendingRps = null;
+        savePendingRps(roomId, sync.getLocalRole(), null);
+        opts.onMatchReset();
+        opts.onClearError();
+      }
+      activeSession.stateHash = nextHash;
+      activeSession.syncReconciling = false;
+      opts.onResetSelection();
+      opts.onRender();
+      opts.onAutoReveal(activeSession);
+    },
+    onRoleChange: (nextRole) => {
+      if (!opts.isActive(activeSession)) return;
+      saveStoredRole(roomId, nextRole);
+      activeSession.pendingRps = null;
+      clearRoomPendingRps(roomId);
+      opts.onResetSelection();
+      opts.onRender();
+    },
+    onError: (err) => {
+      if (!opts.isActive(activeSession)) return;
+      if (err instanceof GameRuleError) {
+        opts.onError(classifyErrorCode(err));
+      }
+    },
+  });
+
+  const initialHash = await sync.init();
+  const pendingRps = loadPendingRps(roomId, localRole, initialState.round);
+
+  const now = Date.now();
+  activeSession = {
+    roomId,
+    roomSecret,
+    inviteUrl,
+    qrSvg,
+    network,
+    sync,
+    transportStatus: 'disconnected',
+    webrtcTimeoutMs: netOpts.webrtcTimeoutMs,
+    freshHost,
+    rejoining: !freshHost && loadStoredStarted(roomId),
+    started: false,
+    connectMethod: 'WebRTC',
+    connectDeadlineMs: now + netOpts.webrtcTimeoutMs,
+    connectWaitingPeer: false,
+    connectTimedOut: false,
+    offlineDeadlineMs: null,
+    offlineTimedOut: false,
+    rpsTimerKey: '',
+    rpsDeadlineMs: null,
+    rpsForfeitInFlight: false,
+    tipIndex: Math.floor(Math.random() * opts.tipCount),
+    tipNextAtMs: now + TIP_ROTATE_MS,
+    greetedPeers: new Set<string>(),
+    syncReconciling: false,
+    stateHash: initialHash,
+    commitInFlight: false,
+    revealInFlight: false,
+    pendingRps,
+  };
+
+  network.onMessage((msg) => {
+    if (!opts.isActive(activeSession)) return;
+    if (msg.type === 'sync_state') {
+      activeSession.syncReconciling = true;
+      opts.onRender();
+    }
+    void sync.handleIncomingMessage(msg).then(() => {
+      if (!opts.isActive(activeSession)) return;
+      if (activeSession.syncReconciling) {
+        activeSession.syncReconciling = false;
+        opts.onRender();
+      }
+      opts.onAutoReveal(activeSession);
+    });
+  });
+
+  network.onStatusChange((status) => {
+    if (!opts.isActive(activeSession)) return;
+    activeSession.transportStatus = status;
+    const statusNow = Date.now();
+    if (status === 'connecting_webrtc') {
+      activeSession.connectMethod = 'WebRTC';
+      activeSession.connectDeadlineMs = statusNow + activeSession.webrtcTimeoutMs;
+      activeSession.connectWaitingPeer = false;
+      activeSession.connectTimedOut = false;
+    } else if (status === 'falling_back_mqtt') {
+      activeSession.connectMethod = 'MQTT';
+      activeSession.connectDeadlineMs = statusNow + mqttConnectTimeoutMs;
+      activeSession.connectWaitingPeer = false;
+      activeSession.connectTimedOut = false;
+    } else if (status === 'connected_mqtt') {
+      activeSession.connectMethod = 'MQTT';
+      activeSession.connectWaitingPeer = true;
+      activeSession.connectDeadlineMs = activeSession.started ? null : statusNow + DISCONNECT_TIMEOUT_MS;
+      activeSession.connectTimedOut = false;
+    } else if (status === 'connected_webrtc') {
+      activeSession.connectMethod = 'WebRTC';
+      activeSession.connectWaitingPeer = false;
+      activeSession.connectDeadlineMs = null;
+      activeSession.connectTimedOut = false;
+    } else if (status === 'error') {
+      activeSession.connectWaitingPeer = false;
+      activeSession.connectDeadlineMs = null;
+    }
+    if (status === 'falling_back_mqtt' || status === 'connecting_webrtc' || status === 'error') {
+      activeSession.greetedPeers.clear();
+      sync.clearRematch();
+    }
+    if (status === 'error') {
+      opts.onError('NetworkError');
+    }
+    if (status === 'connected_mqtt') {
+      void sync.onPeerConnected();
+    }
+    opts.onRender();
+  });
+
+  network.onPeerJoin((peerId) => {
+    if (!opts.isActive(activeSession)) return;
+    activeSession.started = true;
+    activeSession.connectTimedOut = false;
+    activeSession.connectWaitingPeer = false;
+    activeSession.connectDeadlineMs = null;
+    activeSession.offlineDeadlineMs = null;
+    activeSession.offlineTimedOut = false;
+    saveStoredStarted(roomId, true);
+    opts.onClearError();
+    opts.onPeerJoinedRoom();
+    if (!activeSession.greetedPeers.has(peerId)) {
+      activeSession.greetedPeers.add(peerId);
+      void sync.onPeerConnected();
+    }
+    opts.onRender();
+  });
+
+  network.onPeerLeave((peerId) => {
+    if (!opts.isActive(activeSession)) return;
+    activeSession.greetedPeers.delete(peerId);
+    if (!activeSession.greetedPeers.size) sync.clearRematch();
+    opts.onRender();
+  });
+
+  network.onError((error) => {
+    // Keep transient transport failures in the report without exposing raw URLs or keys.
+    if (opts.isActive(activeSession)) opts.onLastError(activeSession.transportStatus + ' ' + error.name);
+  });
+
+  return activeSession;
+}

@@ -1,0 +1,164 @@
+import type { GameState, PlayerId } from '../game/types.ts';
+import { getHelp } from '../i18n/help.ts';
+import {
+  SUPPORTED_LOCALES,
+  formatHistoryEvent,
+  getLocaleLabel,
+  getMessages,
+  getUiCopy,
+  type Locale,
+} from '../i18n/messages.ts';
+import type { RematchStatus } from '../net/sync.ts';
+import type { TransportStatus } from '../net/types.ts';
+import { renderObjectSvg } from '../svg/sprites.ts';
+import { icon } from './art.ts';
+import { button, escapeHtml, shapes, type Selection } from './views.ts';
+
+export type Panel = 'menu' | 'history' | 'help' | 'rules' | 'debug' | 'leave' | 'invite' | 'join';
+
+const PANEL_TITLES: Record<Panel, (locale: Locale) => string> = {
+  menu: (loc) => getUiCopy(loc).menu,
+  debug: (loc) => getUiCopy(loc).debug,
+  help: (loc) => getUiCopy(loc).help,
+  rules: (loc) => getUiCopy(loc).help,
+  history: (loc) => getMessages(loc).battleLogHeading,
+  invite: (loc) => getUiCopy(loc).inviteFriend,
+  leave: (loc) => getUiCopy(loc).leaveRoom,
+  join: (loc) => getMessages(loc).joinRoom,
+};
+
+export function getPanelTitle(locale: Locale, panel: Panel): string {
+  return PANEL_TITLES[panel](locale);
+}
+
+export interface PanelSessionInfo {
+  roomId: string;
+  inviteUrl: string;
+  qrSvg: string;
+  started: boolean;
+  transportStatus: TransportStatus;
+  greetedPeers: ReadonlySet<string>;
+  syncReconciling: boolean;
+  stateHash: string;
+  sync: {
+    getState(): GameState;
+    getLocalRole(): PlayerId;
+    getRematchStatus(): RematchStatus;
+  };
+}
+
+export interface PanelRenderContext {
+  locale: Locale;
+  wobbleValue: number;
+  joinInputDraft: string;
+  webrtcTimeoutDraft: string;
+  mqttBrokersDraft: string;
+  selection: Selection;
+  lastError: string;
+  inviteCopied: boolean;
+  session: PanelSessionInfo | null;
+}
+
+export function renderInvitation(ctx: PanelRenderContext): string {
+  if (!ctx.session) return '';
+  const msg = getMessages(ctx.locale);
+  return `<div class="invitation">
+      ${ctx.session.qrSvg ? `<div class="qr" data-testid="invite-qr">${ctx.session.qrSvg}</div>` : ''}
+      <p>${msg.inviteQrHint}</p>
+      <input class="url" data-testid="invite-url-input" aria-label="${msg.copyInvite}" value="${escapeHtml(ctx.session.inviteUrl)}" readonly>
+      ${button('copy-invite', ctx.inviteCopied ? msg.copiedInvite : msg.copyInvite, ctx.inviteCopied ? 'check' : 'link', 'primary')}
+    </div>`;
+}
+
+// Only include fields safe for a player to paste into a bug report.
+export function buildDiagnostics(ctx: PanelRenderContext): string {
+  const { session } = ctx;
+  const state = session?.sync.getState();
+  return JSON.stringify({
+    viewport: [innerWidth, innerHeight],
+    language: ctx.locale,
+    room: session?.roomId,
+    role: session?.sync.getLocalRole(),
+    transport: session?.transportStatus ?? 'disconnected',
+    peers: session?.greetedPeers.size,
+    round: state?.round,
+    phase: state?.phase,
+    rematch: state?.status === 'finished' ? session?.sync.getRematchStatus() : undefined,
+    actions: state?.actionCount,
+    pendingAction: state?.pendingActionPlayer,
+    committed: state && [!!state.commits.P1, !!state.commits.P2],
+    revealed: state && [!!state.reveals.P1, !!state.reveals.P2],
+    selection: ctx.selection.mode,
+    platform: navigator.userAgent,
+    sync: session?.syncReconciling ? 'reconciling' : 'idle',
+    stateHash: session?.stateHash,
+    lastError: ctx.lastError || null,
+  }, null, 2);
+}
+
+export function renderDebugContent(ctx: PanelRenderContext): string {
+  const msg = getMessages(ctx.locale);
+  const ui = getUiCopy(ctx.locale);
+  return `<div class="stack">
+      <pre data-testid="diagnostics">${escapeHtml(buildDiagnostics(ctx))}</pre>
+      ${button('copy-debug', ui.copyDebug, 'copy')}
+      ${ctx.session ? button('switch-mqtt', msg.switchToMqtt) : ''}
+      <label>WebRTC timeout (ms)
+        <input type="number" min="50" step="100" data-field="webrtc-timeout" value="${escapeHtml(ctx.webrtcTimeoutDraft)}">
+      </label>
+      <label>MQTT WSS brokers
+        <input data-field="mqtt-brokers" value="${escapeHtml(ctx.mqttBrokersDraft)}">
+      </label>
+    </div>`;
+}
+
+export function renderPanelContent(current: Panel, ctx: PanelRenderContext): string {
+  const msg = getMessages(ctx.locale);
+  const ui = getUiCopy(ctx.locale);
+  switch (current) {
+    case 'menu':
+      return `<div class="menu stack">
+          <label>${icon('language')}${msg.languageLabel}
+            <select data-testid="locale-select">${SUPPORTED_LOCALES.map(loc =>
+              `<option value="${loc}"${loc === ctx.locale ? ' selected' : ''}>${getLocaleLabel(loc)}</option>`).join('')}</select>
+          </label>
+          ${button('help', ui.help, 'help', 'quiet')}
+          ${ctx.session?.started ? button('invite', ui.invite, 'link', 'quiet') : ''}
+          <label>${icon('place')}${msg.wobbleLabel}
+            <input id="wobble-slider" type="range" min="0" max="25" value="${ctx.wobbleValue}">
+          </label>
+          ${button('debug', ui.debug, 'debug', 'quiet')}
+          ${ctx.session ? button('leave', ui.leaveRoom, 'leave', 'quiet danger') : ''}
+        </div>`;
+    case 'help':
+    case 'rules': {
+      const rules = current === 'rules';
+      const sections = rules ? getHelp(ctx.locale).rules : getHelp(ctx.locale).howTo;
+      return `<div class="tabs">
+          ${button('help', ui.howToPlay, undefined, rules ? 'quiet' : 'current')}
+          ${button('rules', msg.rulesHeading, undefined, rules ? 'current' : 'quiet')}
+        </div>
+        <ol class="guide">${sections.map(([name, text]) =>
+          `<li><strong>${escapeHtml(name)}</strong><p>${escapeHtml(text)}</p></li>`).join('')}</ol>
+        ${rules ? shapes.map(shape => `<div class="reference">${renderObjectSvg(shape, { width: 62, height: 56 })}
+          <div><strong>${msg.objects[shape].name}</strong><p>${msg.objects[shape].shortDesc}</p></div></div>`).join('') : ''}`;
+    }
+    case 'debug': return renderDebugContent(ctx);
+    case 'join':
+      return `<form class="stack">
+          <input data-testid="join-url-input" aria-label="${ui.pasteInvite}" placeholder="${ui.pasteInvite}" value="${escapeHtml(ctx.joinInputDraft)}" autocomplete="off" autocapitalize="off" spellcheck="false">
+          <div class="join-error" role="alert"></div>
+          ${button('join-room', msg.joinRoom, 'join', 'primary')}
+          ${button('create-room', ui.orCreate, undefined, 'quiet room-switch')}
+        </form>`;
+    case 'invite': return renderInvitation(ctx);
+    case 'leave':
+      return `<p>${ui.leaveConfirm}</p><div class="row">${button('close', ui.cancel)}${button('home', ui.leaveRoom, 'leave', 'danger')}</div>`;
+    case 'history': {
+      const events = ctx.session?.sync.getState().history ?? [];
+      return `<ol class="history" data-testid="history-log">${events.length ?
+        [...events].reverse().map(ev => `<li>${escapeHtml(formatHistoryEvent(ctx.locale, ev))}</li>`).join('') :
+        `<li>${msg.emptyLog}</li>`}</ol>`;
+    }
+  }
+}
