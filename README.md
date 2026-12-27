@@ -1,5 +1,7 @@
 # 天下太平 (World Peace)
 
+Play Now: [網頁版 | Web](https://world-peace-game.pages.dev/)
+
 經典雙人紙筆對戰遊戲的網頁版。純前端點對點連線，不用伺服器，也不用登入，打開連結就能和朋友開戰。
 
 ## 遊戲玩法
