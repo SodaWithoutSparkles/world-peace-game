@@ -242,16 +242,17 @@ export class SyncController {
 
   async handleIncomingMessage(
     raw: unknown,
-    onAdmittedHello?: () => void,
+    onAdmittedHello?: (needsSync?: boolean) => void,
     isPeerCurrent?: () => boolean,
-  ): Promise<void> {
+  ): Promise<boolean> {
     if (!isWireMessageShape(raw)) {
-      return;
+      return false;
     }
     if (raw.clientId === this.localClientId) {
-      return;
+      return false;
     }
     const outgoing: WireMessage[] = [];
+    let synced = false;
     await this.runSerialized(async () => {
       // Several candidates may arrive together when standby MQTT is promoted.
       // Check and acquire the lock in the same queue as the state transition.
@@ -272,7 +273,7 @@ export class SyncController {
         }
       }
       const localHash = await this.ensureHash();
-      await this.processMessage(raw, localHash, outgoing);
+      synced = await this.processMessage(raw, localHash, outgoing);
       if (raw.type === 'hello') {
         // The transport may have left or been replaced during async processing.
         // Commit the lock and notify the session in the same synchronous step.
@@ -284,13 +285,14 @@ export class SyncController {
         if (raw.requestReply || (this.strictPeerLock && this.localRole === 'P1')) {
           outgoing.unshift(this.buildHello(this.localHash));
         }
-        onAdmittedHello?.();
+        onAdmittedHello?.(outgoing.some((msg) => msg.type === 'sync_request'));
       }
     });
 
     for (let i = 0; i < outgoing.length; i += 1) {
       await this.emitMessage(outgoing[i]);
     }
+    return synced;
   }
 
   private async ensureHash(): Promise<string> {
@@ -395,7 +397,7 @@ export class SyncController {
     msg: WireMessage,
     localHash: string,
     outgoing: WireMessage[],
-  ): Promise<void> {
+  ): Promise<boolean> {
     const changingMatch = msg.matchId !== this.matchId;
     if (changingMatch) {
       // A reloaded tab starts with no match ID. Send it the active game even
@@ -408,34 +410,34 @@ export class SyncController {
           msg.type === 'heartbeat_hash')
       ) {
         outgoing.push(this.buildSyncState(localHash));
-        return;
+        return false;
       }
       const rejoining = !this.matchId && this.localState.round === 1 &&
         this.localState.actionCount === 0 && this.localState.phase === 'rps_commit';
       const agreed = (this.rematchStatus === 'accepted' && msg.matchId === this.requestId) ||
         msg.matchId === this.pendingResetId;
-      if (!msg.matchId || (!agreed && !rejoining)) return;
+      if (!msg.matchId || (!agreed && !rejoining)) return false;
       if (msg.type !== 'sync_state') {
         if (msg.type === 'hello' || msg.type === 'delta') {
           outgoing.push({ ...this.buildSyncRequest(localHash), matchId: msg.matchId });
         }
-        return;
+        return false;
       }
     }
 
     if (msg.type === 'rematch') {
       await this.receiveRematch(msg, outgoing);
-      return;
+      return false;
     }
 
     if (msg.type === 'hello') {
       await this.handleHello(msg, localHash, outgoing);
-      return;
+      return false;
     }
 
     if (msg.type === 'delta') {
       await this.handleDelta(msg, localHash, outgoing);
-      return;
+      return false;
     }
 
     if (msg.type === 'heartbeat_hash') {
@@ -446,17 +448,18 @@ export class SyncController {
           outgoing.push(this.buildSyncRequest(localHash));
         }
       }
-      return;
+      return false;
     }
 
     if (msg.type === 'sync_request') {
       outgoing.push(this.buildSyncState(localHash));
-      return;
+      return false;
     }
 
     if (msg.type === 'sync_state') {
-      await this.handleSyncState(msg, localHash, changingMatch, outgoing);
+      return this.handleSyncState(msg, localHash, changingMatch, outgoing);
     }
+    return false;
   }
 
   private async handleHello(
@@ -573,29 +576,29 @@ export class SyncController {
     localHash: string,
     changingMatch: boolean,
     outgoing: WireMessage[],
-  ): Promise<void> {
+  ): Promise<boolean> {
     const verified = await verifySyncStatePayload(this.localState.roomId, msg);
     if (verified.kind === 'invalid') {
       this.onErrorFn?.(verified.error);
-      return;
+      return false;
     }
     const verifiedHash = verified.stateHash;
 
     if (changingMatch && msg.matchId) {
       if (this.localState.status === 'finished' && this.requestId !== msg.matchId &&
-          this.pendingResetId !== msg.matchId) return;
+          this.pendingResetId !== msg.matchId) return false;
       this.startMatch(msg.matchId, msg.state, verifiedHash);
-      return;
+      return true;
     }
     if (verifiedHash === localHash) {
-      return;
+      return true;
     }
 
     if (canAttemptCommutativeRpsMerge(this.localState, msg.state)) {
       const mergeResult = await tryCommutativeRpsMerge(this.localState, msg.state);
       if (mergeResult.kind === 'tampered') {
         this.onErrorFn?.(mergeResult.error);
-        return;
+        return false;
       }
       if (mergeResult.kind === 'ok') {
         const merged = mergeResult.state;
@@ -607,11 +610,11 @@ export class SyncController {
           if (mergedHash !== verifiedHash) {
             outgoing.push(this.buildSyncState(mergedHash));
           }
-          return;
+          return true;
         }
         if (mergedHash !== verifiedHash) {
           outgoing.push(this.buildSyncState(mergedHash));
-          return;
+          return true;
         }
       }
     }
@@ -626,5 +629,6 @@ export class SyncController {
     } else {
       outgoing.push(this.buildSyncState(localHash));
     }
+    return true;
   }
 }

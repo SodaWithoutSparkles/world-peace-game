@@ -100,3 +100,55 @@ try {
 } finally {
   await transport.disconnect();
 }
+
+// A single hanging broker must not block send() when another broker acknowledges.
+{
+  const hanging = Object.assign(new FakeBroker(), {
+    publish(_topic: string, _payload: string, _opts?: unknown, _done?: (err?: Error) => void): void {
+      // Never invokes callback.
+    },
+  });
+  const healthy = Object.assign(new FakeBroker(), {
+    publish(_topic: string, _payload: string, _opts?: unknown, done?: (err?: Error) => void): void {
+      done?.();
+    },
+  });
+  const multi = await createMqttTransport(
+    { roomId: 'mqtt-fast-ack', roomSecret: secret, clientId: 'self', brokers: ['hang', 'ok'], connectAll: true, connectTimeoutMs: 50 },
+    async (url) => (url === 'hang' ? hanging : healthy) as unknown as MqttClient,
+  );
+  try {
+    await Promise.race([
+      multi.send({ type: 'heartbeat_hash', clientId: 'self', sender: 'P1', round: 1, seq: 0, stateHash: 'a'.repeat(64) }),
+      new Promise<never>((_, reject) => setTimeout(() => reject(new Error('send waited for hanging broker')), 250)),
+    ]);
+  } finally {
+    await multi.disconnect();
+  }
+}
+
+// If all connected brokers drop or never ack, send() rejects instead of hanging forever.
+for (const failure of ['close', 'timeout']) {
+  const broken = Object.assign(new FakeBroker(), {
+    publish(_topic: string, _payload: string, _opts?: unknown, done?: (err?: Error) => void): void {
+      if (done && failure === 'close') {
+        broken.connected = false;
+        broken.emit('close');
+      }
+    },
+  });
+  const single = await createMqttTransport(
+    { roomId: 'mqtt-all-hang', roomSecret: secret, clientId: 'self', brokers: ['bad'], connectTimeoutMs: failure === 'close' ? 5000 : 50 },
+    async () => broken as unknown as MqttClient,
+  );
+  try {
+    await Promise.race([
+      assert.rejects(
+        single.send({ type: 'heartbeat_hash', clientId: 'self', sender: 'P1', round: 1, seq: 0, stateHash: 'a'.repeat(64) }),
+      ),
+      new Promise<never>((_, reject) => setTimeout(() => reject(new Error(`send stalled on ${failure}`)), 500)),
+    ]);
+  } finally {
+    await single.disconnect();
+  }
+}

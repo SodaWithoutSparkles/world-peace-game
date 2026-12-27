@@ -65,6 +65,7 @@ export async function handleRpsForfeit(
   if (
     !deps.isActive(currentSession) ||
     isSessionOffline(currentSession) ||
+    currentSession.syncReconciling ||
     currentSession.commitInFlight ||
     currentSession.rpsForfeitInFlight ||
     state.status !== 'playing' ||
@@ -96,6 +97,7 @@ export async function handleRpsPick(
   if (
     !deps.isActive(currentSession) ||
     isSessionOffline(currentSession) ||
+    currentSession.syncReconciling ||
     currentSession.commitInFlight ||
     currentSession.rpsForfeitInFlight ||
     state.status !== 'playing' ||

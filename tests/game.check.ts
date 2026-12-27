@@ -2141,6 +2141,50 @@ test('a failed lobby clear releases republishing on socket close or missing ackn
   }
 });
 
+test('initial lobby publish rejects on socket close or missing acknowledgement', async () => {
+  for (const failure of ['close', 'timeout']) {
+    const ends: boolean[] = [];
+    const options = {
+      roomId: generateRoomId(), roomSecret: generateRoomSecret(), code: generateShortCode(),
+      locale: 'en' as const, listing: { seq: 0, createdAt: 0 },
+      connectTimeoutMs: failure === 'close' ? 5000 : 50,
+      connect: async () => {
+        const client = Object.assign(new EventEmitter(), {
+          connected: true,
+          publish(_topic: string, _payload: string, _opts: unknown, _done: () => void) {
+            if (failure === 'close') {
+              client.connected = false;
+              client.emit('close');
+            }
+            // Never invokes ack callback.
+          },
+          end(force: boolean, done?: () => void) {
+            ends.push(force);
+            done?.();
+          },
+        });
+        return client as unknown as MqttClient;
+      },
+    };
+    const publisher = new PublicLobbyPublisher(options);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([
+        assert.rejects(publisher.publish()),
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => reject(new Error(`initial publish stalled after ${failure}`)), 500);
+        }),
+      ]);
+      await publisher.unpublish();
+      assert.equal(publisher.isActive(), false);
+      assert.deepEqual(ends, [true]);
+    } finally {
+      clearTimeout(timer);
+      await publisher.unpublish();
+    }
+  }
+});
+
 test('public lobby validates signed short-code listings and blocks tampering, free text, and cross-topic spoofs', async () => {
   for (let i = 0; i < 20; i += 1) {
     assert.match(generateShortCode(), SHORT_CODE_RE);

@@ -100,7 +100,10 @@ export class PublicLobbyPublisher {
     });
 
     await this.sendHeartbeat();
-    if (this.stopped || !this.active) return;
+    if (this.stopped) return;
+    if (!this.active || !client.connected) {
+      throw new Error('Lobby MQTT closed before publish completed');
+    }
 
     this.heartbeatTimer = setInterval(() => {
       if (this.stopped || !this.active) {
@@ -111,7 +114,7 @@ export class PublicLobbyPublisher {
         void this.unpublish();
         return;
       }
-      void this.sendHeartbeat();
+      void this.sendHeartbeat().catch(() => {});
     }, LOBBY_HEARTBEAT_INTERVAL_MS);
   }
 
@@ -202,7 +205,24 @@ export class PublicLobbyPublisher {
     retain: boolean,
     messageExpiryInterval?: number,
   ): Promise<void> {
+    const timeoutMs = Math.min(this.connectTimeoutMs, DEFAULT_MQTT_CONNECT_TIMEOUT_MS);
     return new Promise((resolve, reject) => {
+      let settled = false;
+      const finish = (err?: unknown): void => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        client.removeListener('close', onClose);
+        if (err) reject(err instanceof Error ? err : new Error(String(err)));
+        else resolve();
+      };
+      const onClose = (): void => {
+        finish(new Error('Lobby MQTT closed before publish ack'));
+      };
+      const timer = setTimeout(() => {
+        finish(new Error(`Lobby MQTT publish timeout after ${timeoutMs}ms`));
+      }, timeoutMs);
+      client.once('close', onClose);
       client.publish(
         this.topic,
         payload,
@@ -212,8 +232,7 @@ export class PublicLobbyPublisher {
           properties: messageExpiryInterval ? { messageExpiryInterval } : undefined,
         },
         (err) => {
-          if (err) reject(err);
-          else resolve();
+          finish(err);
         },
       );
     });

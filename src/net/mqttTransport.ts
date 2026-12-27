@@ -359,22 +359,34 @@ export async function createMqttTransport(
         { ...message, connectionId },
       );
       const serialized = JSON.stringify(envelope);
-      const sendResults = await Promise.allSettled(
-        connectedClients.map((client) => new Promise<void>((resolve, reject) => {
-          client.publish(topic, serialized, { qos: 1 }, (err) => {
-            if (err) {
-              reject(err instanceof Error ? err : new Error(String(err)));
-            } else {
-              resolve();
-            }
-          });
-        })),
-      );
-      if (!sendResults.some((r) => r.status === 'fulfilled')) {
-        const firstErr = sendResults.find((r) => r.status === 'rejected');
-        throw firstErr && firstErr.status === 'rejected'
-          ? firstErr.reason
-          : new Error('MQTT publish failed');
+      const publishAttempts = connectedClients.map((client) => new Promise<void>((resolve, reject) => {
+        let settled = false;
+        const finish = (err?: unknown): void => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          client.removeListener('close', onClose);
+          if (err) reject(err instanceof Error ? err : new Error(String(err)));
+          else resolve();
+        };
+        const onClose = (): void => {
+          finish(new Error('MQTT connection closed before publish ack'));
+        };
+        const timer = setTimeout(() => {
+          finish(new Error(`MQTT publish timeout after ${connectTimeoutMs}ms`));
+        }, connectTimeoutMs);
+        client.once('close', onClose);
+        client.publish(topic, serialized, { qos: 1 }, (err) => {
+          finish(err);
+        });
+      }));
+      try {
+        await Promise.any(publishAttempts);
+      } catch (err) {
+        if (err instanceof AggregateError && err.errors.length > 0) {
+          throw err.errors[0];
+        }
+        throw new Error('MQTT publish failed');
       }
     },
     onMessage(handler): void {

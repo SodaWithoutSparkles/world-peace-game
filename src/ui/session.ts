@@ -122,6 +122,7 @@ export async function createRoomSession(opts: CreateRoomSessionOptions): Promise
 
   // Late-bound reference filled synchronously below before any callback fires.
   let activeSession!: RoomSession;
+  let awaitingSync = false;
 
   const network = new NetworkManager({
     factories: opts.transportFactories,
@@ -176,7 +177,7 @@ export async function createRoomSession(opts: CreateRoomSessionOptions): Promise
         opts.onClearError();
       }
       activeSession.stateHash = nextHash;
-      activeSession.syncReconciling = false;
+      activeSession.syncReconciling = awaitingSync;
       opts.onResetSelection();
       opts.onRender();
       opts.onAutoReveal(activeSession);
@@ -245,10 +246,16 @@ export async function createRoomSession(opts: CreateRoomSessionOptions): Promise
       opts.onRender();
     }
     const isCurrent = () => opts.isActive(activeSession) && isCurrentPeer();
-    void sync.handleIncomingMessage(msg, () => admitPeer(peerId), isCurrent).then(() => {
+    void sync.handleIncomingMessage(msg, (needsSync) => admitPeer(peerId, needsSync), isCurrent).then((synced) => {
       if (!opts.isActive(activeSession)) return;
-      if (activeSession.syncReconciling) {
-        activeSession.syncReconciling = false;
+      if (msg.type === 'sync_state') {
+        if (synced) {
+          awaitingSync = false;
+          activeSession.syncReconciling = false;
+          if (activeSession.greetedPeers.size > 0) markStarted();
+        } else {
+          activeSession.syncReconciling = awaitingSync;
+        }
         opts.onRender();
       }
       opts.onAutoReveal(activeSession);
@@ -279,6 +286,8 @@ export async function createRoomSession(opts: CreateRoomSessionOptions): Promise
     }
     if (status === 'falling_back_mqtt' || status === 'connecting_webrtc' || status === 'error') {
       activeSession.greetedPeers.clear();
+      awaitingSync = false;
+      activeSession.syncReconciling = false;
       sync.clearRematch();
     }
     if (status === 'error') {
@@ -303,8 +312,33 @@ export async function createRoomSession(opts: CreateRoomSessionOptions): Promise
     void sync.onPeerConnected();
   });
 
-  function admitPeer(peerId: string): void {
-    if (activeSession.greetedPeers.has(peerId)) return;
+  function markStarted(): void {
+    if (activeSession.started) return;
+    activeSession.started = true;
+    activeSession.connectTimedOut = false;
+    activeSession.connectWaitingPeer = false;
+    activeSession.connectDeadlineMs = null;
+    activeSession.offlineDeadlineMs = null;
+    activeSession.offlineTimedOut = false;
+    saveStoredStarted(roomId, true);
+    opts.onClearError();
+    opts.onPeerJoinedRoom();
+  }
+
+  function admitPeer(peerId: string, needsSync = false): void {
+    if (activeSession.greetedPeers.has(peerId)) {
+      if (needsSync) {
+        awaitingSync = true;
+        activeSession.syncReconciling = true;
+        opts.onRender();
+      } else if (!activeSession.started) {
+        awaitingSync = false;
+        activeSession.syncReconciling = false;
+        markStarted();
+        opts.onRender();
+      }
+      return;
+    }
     activeSession.greetedPeers.add(peerId);
     network.confirmWebRtcPeer();
     const peerClientId = sync.getPeerClientId();
@@ -319,15 +353,17 @@ export async function createRoomSession(opts: CreateRoomSessionOptions): Promise
       activeSession.lobbyError = false;
       void pub.unpublish();
     }
-    activeSession.started = true;
-    activeSession.connectTimedOut = false;
-    activeSession.connectWaitingPeer = false;
-    activeSession.connectDeadlineMs = null;
-    activeSession.offlineDeadlineMs = null;
-    activeSession.offlineTimedOut = false;
-    saveStoredStarted(roomId, true);
-    opts.onClearError();
-    opts.onPeerJoinedRoom();
+    // Wait for sync_state before unlocking play when the peer's hello differs,
+    // so a reloaded tab cannot overwrite its saved RPS nonce.
+    if (needsSync) {
+      awaitingSync = true;
+      activeSession.syncReconciling = true;
+      opts.onRender();
+      return;
+    }
+    awaitingSync = false;
+    activeSession.syncReconciling = false;
+    markStarted();
     opts.onRender();
   }
 
