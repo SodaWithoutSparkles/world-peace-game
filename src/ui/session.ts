@@ -93,13 +93,10 @@ export async function createRoomSession(opts: CreateRoomSessionOptions): Promise
   const inviteUrl = buildInviteUrl(baseUrl, roomId, roomSecret);
 
   if (typeof window !== 'undefined') {
-    const targetHash = `#room=${encodeURIComponent(roomId)}&k=${encodeURIComponent(roomSecret)}`;
-    if (window.location.hash !== targetHash) {
-      window.history.replaceState(
-        null,
-        '',
-        `${window.location.pathname}${window.location.search}${targetHash}`,
-      );
+    const targetUrl = new URL(inviteUrl);
+    const targetPath = `${targetUrl.pathname}${targetUrl.search}${targetUrl.hash}`;
+    if (`${window.location.pathname}${window.location.search}${window.location.hash}` !== targetPath) {
+      window.history.replaceState(null, '', targetPath);
     }
   }
 

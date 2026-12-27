@@ -13,6 +13,7 @@ import {
   generateRoomId,
   generateRoomSecret,
   parseInviteParams,
+  stripJoinPath,
 } from '../net/invite.ts';
 import { githubIcon, icon } from './art.ts';
 import { copyTextWithFallback } from './clipboard.ts';
@@ -424,7 +425,7 @@ export function mountApp(root: HTMLElement): () => void {
         closePanel();
         clearError();
         if (session) saveStoredStarted(session.roomId, false);
-        window.history.replaceState(null, '', window.location.pathname + window.location.search);
+        window.history.replaceState(null, '', stripJoinPath(window.location.pathname) + window.location.search);
         void teardownSession();
         render();
         return;

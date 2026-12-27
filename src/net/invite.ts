@@ -19,6 +19,10 @@ export function generateRoomSecret(): string {
   return randomHex(16);
 }
 
+export function stripJoinPath(pathname: string): string {
+  return pathname.replace(/\/(?:join(?:\/index\.html|\/)?|index\.html)$/, '/');
+}
+
 export function buildInviteUrl(baseUrl: string, roomId: string, roomSecret: string): string {
   if (typeof baseUrl !== 'string' || baseUrl.trim().length === 0) {
     throw new Error('baseUrl must be a non-empty string');
@@ -29,8 +33,11 @@ export function buildInviteUrl(baseUrl: string, roomId: string, roomSecret: stri
   if (typeof roomSecret !== 'string' || roomSecret.trim().length === 0) {
     throw new Error('roomSecret must be a non-empty string');
   }
-  const cleanBase = baseUrl.split('#')[0];
-  return `${cleanBase}#room=${encodeURIComponent(roomId)}&k=${encodeURIComponent(roomSecret)}`;
+  // ponytail: route invites via static join/index.html so social crawlers get invite OG tags without sending #room/#k to any server
+  const url = new URL(baseUrl.split('#')[0]);
+  const cleanPath = stripJoinPath(url.pathname);
+  url.pathname = `${cleanPath.endsWith('/') ? cleanPath : `${cleanPath}/`}join/`;
+  return `${url.toString()}#room=${encodeURIComponent(roomId)}&k=${encodeURIComponent(roomSecret)}`;
 }
 
 export function parseInviteParams(urlOrHash: string): InviteParams | null {

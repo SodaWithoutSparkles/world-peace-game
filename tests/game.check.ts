@@ -1409,7 +1409,27 @@ test('invite URL build/parse round-trip and QR SVG generation', async () => {
   assert.match(roomSecret, /^[0-9a-f]{32}$/);
 
   const inviteUrl = buildInviteUrl('https://example.com/world-peace/#stale', roomId, roomSecret);
-  assert.equal(inviteUrl, `https://example.com/world-peace/#room=${roomId}&k=${roomSecret}`);
+  assert.equal(inviteUrl, `https://example.com/world-peace/join/#room=${roomId}&k=${roomSecret}`);
+  assert.equal(
+    buildInviteUrl('https://example.com/world-peace/join/', roomId, roomSecret),
+    `https://example.com/world-peace/join/#room=${roomId}&k=${roomSecret}`,
+  );
+  assert.equal(
+    buildInviteUrl('https://example.com/index.html?webrtcTimeoutMs=5000', roomId, roomSecret),
+    `https://example.com/join/?webrtcTimeoutMs=5000#room=${roomId}&k=${roomSecret}`,
+  );
+  assert.equal(
+    buildInviteUrl('https://example.com/join/index.html', roomId, roomSecret),
+    `https://example.com/join/#room=${roomId}&k=${roomSecret}`,
+  );
+  assert.equal(
+    buildInviteUrl('https://example.com/world-peace', roomId, roomSecret),
+    `https://example.com/world-peace/join/#room=${roomId}&k=${roomSecret}`,
+  );
+  assert.equal(
+    buildInviteUrl('https://example.com/myjoin/', roomId, roomSecret),
+    `https://example.com/myjoin/join/#room=${roomId}&k=${roomSecret}`,
+  );
 
   assert.deepEqual(parseInviteParams(inviteUrl), { roomId, roomSecret });
   assert.deepEqual(parseInviteParams(`#room=${roomId}&k=${roomSecret}`), { roomId, roomSecret });
