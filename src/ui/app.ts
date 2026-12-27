@@ -404,7 +404,7 @@ export function mountApp(root: HTMLElement): () => void {
         portrait: portrait.matches,
         committing: session.commitInFlight,
         rematch: session.sync.getRematchStatus(),
-        canRetryReveal: !!session.pendingRps && !session.revealInFlight && !!errorBannerText,
+        canRetryReveal: !!session.pendingRps && session.revealInFlight !== session.pendingRps && !!errorBannerText,
         offline: isSessionOffline(session),
         offlineCountdown: remainingSec(session.offlineDeadlineMs, now),
         offlineTimedOut: session.offlineTimedOut,

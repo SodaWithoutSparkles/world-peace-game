@@ -55,7 +55,7 @@ export interface RoomSession {
   syncReconciling: boolean;
   stateHash: string;
   commitInFlight: boolean;
-  revealInFlight: boolean;
+  revealInFlight: PendingRpsSecret | null;
   pendingRps: PendingRpsSecret | null;
 }
 
@@ -138,16 +138,22 @@ export async function createRoomSession(opts: CreateRoomSessionOptions): Promise
     onStateChange: (nextState, nextHash, op) => {
       if (!opts.isActive(activeSession)) return;
       const fx = op ? buildAttackFx(prevState, nextState, op) : null;
+      const wasRevealing = prevState.phase === 'rps_reveal';
       prevState = nextState;
       if (fx) opts.onAttackFx(fx);
       const localRoleNow = sync.getLocalRole();
       if (
         activeSession.pendingRps &&
         (activeSession.pendingRps.round !== nextState.round ||
-          (nextState.phase === 'rps_commit' && nextState.commits[localRoleNow] === null))
+          nextState.phase === 'action' ||
+          nextState.phase === 'finished' ||
+          (nextState.phase === 'rps_commit' &&
+            nextState.commits[localRoleNow] === null && !activeSession.commitInFlight))
       ) {
         activeSession.pendingRps = null;
-        savePendingRps(roomId, localRoleNow, null);
+        // A locally resolved round doesn't prove our reveal reached the peer.
+        // Retain one recovery secret across reload until replaced by the next pick.
+        if (!wasRevealing) savePendingRps(roomId, localRoleNow, null);
       }
       if (
         nextState.round === 1 &&
@@ -218,7 +224,7 @@ export async function createRoomSession(opts: CreateRoomSessionOptions): Promise
     syncReconciling: false,
     stateHash: initialHash,
     commitInFlight: false,
-    revealInFlight: false,
+    revealInFlight: null,
     pendingRps,
   };
 

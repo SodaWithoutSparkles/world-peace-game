@@ -22,19 +22,7 @@ export async function maybeAutoReveal(currentSession: RoomSession, deps: RpsActi
   const state = currentSession.sync.getState();
   const role = currentSession.sync.getLocalRole();
 
-  if (state.status !== 'playing' || state.phase !== 'rps_reveal') {
-    if (
-      currentSession.pendingRps &&
-      (currentSession.pendingRps.round < state.round ||
-        (state.phase === 'action' && currentSession.pendingRps.round === state.round))
-    ) {
-      currentSession.pendingRps = null;
-      savePendingRps(currentSession.roomId, role, null);
-    }
-    return;
-  }
-
-  if (state.reveals[role] !== null || currentSession.revealInFlight) {
+  if (state.status !== 'playing' || state.phase !== 'rps_reveal' || state.reveals[role] !== null) {
     return;
   }
 
@@ -43,9 +31,9 @@ export async function maybeAutoReveal(currentSession: RoomSession, deps: RpsActi
     pending = loadPendingRps(currentSession.roomId, role, state.round);
     currentSession.pendingRps = pending;
   }
-  if (!pending) return;
+  if (!pending || currentSession.revealInFlight === pending) return;
 
-  currentSession.revealInFlight = true;
+  currentSession.revealInFlight = pending;
   try {
     await currentSession.sync.submitLocalOp({
       type: 'rps_reveal',
@@ -54,13 +42,15 @@ export async function maybeAutoReveal(currentSession: RoomSession, deps: RpsActi
       move: pending.move,
       nonce: pending.nonce,
     });
-    currentSession.pendingRps = null;
-    savePendingRps(currentSession.roomId, role, null);
   } catch (err) {
-    if (deps.isActive(currentSession)) deps.onError(classifyErrorCode(err));
+    if (deps.isActive(currentSession) && currentSession.pendingRps === pending) {
+      deps.onError(classifyErrorCode(err));
+    }
   } finally {
-    currentSession.revealInFlight = false;
-    deps.onRender();
+    if (currentSession.revealInFlight === pending) {
+      currentSession.revealInFlight = null;
+      if (deps.isActive(currentSession)) deps.onRender();
+    }
   }
 }
 
@@ -104,12 +94,19 @@ export async function handleRpsPick(
   const state = currentSession.sync.getState();
   const role = currentSession.sync.getLocalRole();
   if (
+    !deps.isActive(currentSession) ||
+    isSessionOffline(currentSession) ||
     currentSession.commitInFlight ||
+    currentSession.rpsForfeitInFlight ||
     state.status !== 'playing' ||
     state.phase !== 'rps_commit' ||
     state.commits[role] !== null
   ) {
     return;
+  }
+  // The countdown tick can run late, especially in a background tab.
+  if (currentSession.rpsDeadlineMs !== null && Date.now() >= currentSession.rpsDeadlineMs) {
+    return handleRpsForfeit(currentSession, state.round, deps);
   }
   currentSession.commitInFlight = true;
   deps.onClearError();

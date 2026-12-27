@@ -2485,6 +2485,10 @@ test('regression: reconnected fresh peer recovers both rematch matchId sync and 
   assert.equal(p1Rejoin.getState().commits.P1, null);
 });
 
+test('RPS picks survive overlapping commits, delayed sends and reloads, and respect the deadline', async () => {
+  await import('./rps.check.ts');
+});
+
 // ---------------------------------------------------------------------------
 // Runner
 // ---------------------------------------------------------------------------
