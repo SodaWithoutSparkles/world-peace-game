@@ -1,7 +1,7 @@
 import { connect, type MqttClient } from 'mqtt';
 import { DEFAULT_MQTT_BROKERS } from './types.ts';
 
-function connectLobbyBroker(
+export function connectLobbyBroker(
   brokerUrl: string,
   connectTimeoutMs: number,
   options?: { subscribeTopic?: string; willTopic?: string },

@@ -1,5 +1,5 @@
 import type { MqttClient } from 'mqtt';
-import { connectFirstAvailableLobbyBroker } from './lobbyMqtt.ts';
+import { connectLobbyBroker } from './lobbyMqtt.ts';
 import {
   LOBBY_WILDCARD_TOPIC,
   LobbyDirectory,
@@ -25,7 +25,7 @@ export class PublicLobbyBrowser {
   private readonly connectTimeoutMs: number;
   private readonly onUpdate: (entries: LobbyEntry[]) => void;
   private readonly onStatus: (status: LobbyBrowserStatus) => void;
-  private client: MqttClient | null = null;
+  private clients: MqttClient[] = [];
   private pruneTimer: ReturnType<typeof setInterval> | null = null;
   private epoch = 0;
   private disposed = false;
@@ -49,46 +49,69 @@ export class PublicLobbyBrowser {
     this.onStatus('connecting');
     this.onUpdate([]);
 
-    try {
-      const client = await connectFirstAvailableLobbyBroker(this.brokers, this.connectTimeoutMs, {
-        subscribeTopic: LOBBY_WILDCARD_TOPIC,
-      });
-      if (this.disposed || epoch !== this.epoch) {
-        client.end(true);
-        return;
-      }
-      this.client = client;
+    let ready = false;
+    let remaining = this.brokers.length;
+    const dead = new Set<MqttClient>();
 
-      client.on('message', (topic, payload) => {
-        if (this.disposed || epoch !== this.epoch) return;
-        const raw = typeof payload === 'string' ? payload : new Uint8Array(payload);
-        void verifyLobbyMessage(topic, raw).then((verified) => {
-          if (this.disposed || epoch !== this.epoch) return;
-          if (this.directory.apply(verified).changed) {
-            this.onUpdate(this.directory.list());
-          }
-        }).catch(() => {
-          // Drop malformed or unverified lobby payloads silently.
-        });
-      });
-
-      client.on('error', () => {
-        if (this.disposed || epoch !== this.epoch) return;
-        this.onStatus('error');
-      });
-
-      this.pruneTimer = setInterval(() => {
-        if (this.disposed || epoch !== this.epoch) return;
-        if (this.directory.prune()) {
-          this.onUpdate(this.directory.list());
-        }
-      }, PRUNE_INTERVAL_MS);
-
-      this.onStatus('ready');
-    } catch {
+    const checkAllFailed = (): void => {
       if (this.disposed || epoch !== this.epoch) return;
-      this.onStatus('error');
-    }
+      if (remaining === 0 && this.clients.every((c) => dead.has(c))) {
+        this.onStatus('error');
+      }
+    };
+
+    // Query all configured brokers in parallel so a host on any fallback
+    // broker still appears on the public board.
+    await Promise.allSettled(
+      this.brokers.map(async (brokerUrl) => {
+        try {
+          const client = await connectLobbyBroker(brokerUrl, this.connectTimeoutMs, {
+            subscribeTopic: LOBBY_WILDCARD_TOPIC,
+          });
+          if (this.disposed || epoch !== this.epoch) {
+            client.end(true);
+            return;
+          }
+          this.clients.push(client);
+
+          client.on('message', (topic, payload) => {
+            if (this.disposed || epoch !== this.epoch) return;
+            const raw = typeof payload === 'string' ? payload : new Uint8Array(payload);
+            void verifyLobbyMessage(topic, raw).then((verified) => {
+              if (this.disposed || epoch !== this.epoch) return;
+              if (this.directory.apply(verified).changed) {
+                this.onUpdate(this.directory.list());
+              }
+            }).catch(() => {
+              // Drop malformed or unverified lobby payloads silently.
+            });
+          });
+
+          const markDead = (): void => {
+            dead.add(client);
+            checkAllFailed();
+          };
+          client.on('error', markDead);
+          client.on('close', markDead);
+
+          if (!ready) {
+            ready = true;
+            this.pruneTimer = setInterval(() => {
+              if (this.disposed || epoch !== this.epoch) return;
+              if (this.directory.prune()) {
+                this.onUpdate(this.directory.list());
+              }
+            }, PRUNE_INTERVAL_MS);
+            this.onStatus('ready');
+          }
+        } catch {
+          // Individual broker failures are tolerated as long as another connects.
+        } finally {
+          remaining -= 1;
+          checkAllFailed();
+        }
+      }),
+    );
   }
 
   dispose(): void {
@@ -104,11 +127,11 @@ export class PublicLobbyBrowser {
       clearInterval(this.pruneTimer);
       this.pruneTimer = null;
     }
-    if (this.client) {
-      const prev = this.client;
-      this.client = null;
+    const prev = this.clients;
+    this.clients = [];
+    for (const client of prev) {
       try {
-        prev.end(true);
+        client.end(true);
       } catch {
         // Ignore cleanup errors.
       }
