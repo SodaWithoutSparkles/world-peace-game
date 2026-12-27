@@ -39,7 +39,7 @@ export interface RoomSession {
   freshHost: boolean;
   rejoining: boolean;
   started: boolean;
-  connectMethod: 'WebRTC' | 'MQTT' | null;
+  connectMethod: 'WebRTC' | 'MQTT' | 'WebRTC + MQTT' | null;
   connectDeadlineMs: number | null;
   connectWaitingPeer: boolean;
   connectTimedOut: boolean;
@@ -119,6 +119,7 @@ export async function createRoomSession(opts: CreateRoomSessionOptions): Promise
     webrtcTimeoutMs: netOpts.webrtcTimeoutMs,
     mqttConnectTimeoutMs,
     mqttBrokers: netOpts.mqttBrokers,
+    mqttConnectAll: netOpts.mqttConnectAll,
     clientId,
   });
 
@@ -188,7 +189,7 @@ export async function createRoomSession(opts: CreateRoomSessionOptions): Promise
     rejoining: !freshHost && loadStoredStarted(roomId),
     started: false,
     connectMethod: 'WebRTC',
-    connectDeadlineMs: now + netOpts.webrtcTimeoutMs,
+    connectDeadlineMs: null,
     connectWaitingPeer: false,
     connectTimedOut: false,
     offlineDeadlineMs: null,
@@ -227,8 +228,8 @@ export async function createRoomSession(opts: CreateRoomSessionOptions): Promise
     activeSession.transportStatus = status;
     const statusNow = Date.now();
     if (status === 'connecting_webrtc') {
-      activeSession.connectMethod = 'WebRTC';
-      activeSession.connectDeadlineMs = statusNow + activeSession.webrtcTimeoutMs;
+      activeSession.connectMethod = network.isStandbyMqttReady() ? 'WebRTC + MQTT' : 'WebRTC';
+      activeSession.connectDeadlineMs = null;
       activeSession.connectWaitingPeer = false;
       activeSession.connectTimedOut = false;
     } else if (status === 'falling_back_mqtt') {
@@ -260,6 +261,14 @@ export async function createRoomSession(opts: CreateRoomSessionOptions): Promise
     if (status === 'connected_mqtt') {
       void sync.onPeerConnected();
     }
+    opts.onRender();
+  });
+
+  network.onStandbyMqttChange((ready) => {
+    if (!opts.isActive(activeSession) || activeSession.transportStatus !== 'connecting_webrtc') {
+      return;
+    }
+    activeSession.connectMethod = ready ? 'WebRTC + MQTT' : 'WebRTC';
     opts.onRender();
   });
 

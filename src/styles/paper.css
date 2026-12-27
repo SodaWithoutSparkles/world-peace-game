@@ -19,14 +19,17 @@ button, input, select { font: inherit; color: inherit; }
 button, [role=button], select, input[type=range] { cursor: pointer; touch-action: manipulation; }
 button, [role=button] { -webkit-tap-highlight-color: transparent; user-select: none; }
 :focus-visible { outline: 3px solid #bd7600; outline-offset: 2px; }
-button, input:not([type=range]), select {
+button, input:not([type=range]):not([type=checkbox]), select {
   min-height: 46px;
   background: var(--paper);
   border: 1px solid #8d969e;
   border-radius: 6px;
   padding: 8px 12px;
 }
-input:not([type=range]) { width: 100%; min-width: 0; }
+input:not([type=range]):not([type=checkbox]) { width: 100%; min-width: 0; }
+input[type=checkbox] { width: 20px; height: 20px; margin: 0; flex-shrink: 0; }
+.check-row { display: flex; align-items: center; gap: 10px; cursor: pointer; }
+fieldset { border: 1px solid #8d969e; border-radius: 6px; padding: 10px 12px; }
 button {
   display: inline-flex;
   align-items: center;

@@ -7,25 +7,47 @@ import {
 import {
   DEFAULT_MQTT_BROKERS,
   DEFAULT_MQTT_CONNECT_TIMEOUT_MS,
+  selectPinnedBrokerIndex,
   type MqttTransportOptions,
   type TransportAdapter,
   type WireMessage,
 } from './types.ts';
 
+const MQTT_RECONNECT_PERIOD_MS = 4_000;
+const MQTT_MAX_RECONNECT_ATTEMPTS = 5;
+const PRESENCE_RETRY_INTERVAL_MS = 5_000;
+const PRESENCE_MAX_RETRIES = 5;
+
+export function resolveMqttBrokers(
+  roomId: string,
+  brokers?: readonly string[],
+  connectAll = false,
+  brokerIndex?: number,
+): string[] {
+  const pool = brokers && brokers.length > 0 ? brokers : DEFAULT_MQTT_BROKERS;
+  const unique = [...new Set(pool.map((url) => url.trim()).filter((url) => url.length > 0))];
+  if (unique.length === 0) return [DEFAULT_MQTT_BROKERS[0]];
+  if (connectAll) return unique;
+  const idx = brokerIndex !== undefined && Number.isInteger(brokerIndex) && brokerIndex >= 0
+    ? brokerIndex % unique.length
+    : selectPinnedBrokerIndex(roomId, unique.length);
+  return [unique[idx]];
+}
+
 function connectToBroker(
   brokerUrl: string,
   topic: string,
   connectTimeoutMs: number,
-  clientId?: string,
   leavePayload?: string,
 ): Promise<MqttClient> {
   return new Promise((resolve, reject) => {
     let settled = false;
+    // Use a random broker clientId (clean: true keeps no session state) so a
+    // duplicated tab or slow half-open mobile socket cannot kick the live one.
     const client = connect(brokerUrl, {
       clean: true,
       connectTimeout: connectTimeoutMs,
-      reconnectPeriod: 0,
-      clientId: clientId ? `wp-${clientId.slice(0, 12)}` : undefined,
+      reconnectPeriod: MQTT_RECONNECT_PERIOD_MS,
       will: leavePayload ? { topic, payload: leavePayload, qos: 1, retain: false } : undefined,
     });
 
@@ -87,9 +109,12 @@ function connectToBroker(
 export async function createMqttTransport(
   options: MqttTransportOptions,
 ): Promise<TransportAdapter> {
-  const brokers = options.brokers && options.brokers.length > 0
-    ? options.brokers
-    : DEFAULT_MQTT_BROKERS;
+  const targetBrokers = resolveMqttBrokers(
+    options.roomId,
+    options.brokers,
+    options.connectAll,
+    options.brokerIndex,
+  );
   const connectTimeoutMs = options.connectTimeoutMs ?? DEFAULT_MQTT_CONNECT_TIMEOUT_MS;
   const topic = await mqttTopicForRoom(options.roomId);
   // Scope the broker's departure notice to this connection. A late will from
@@ -99,30 +124,26 @@ export async function createMqttTransport(
     options.roomId, options.roomSecret, { type: 'leave', clientId: options.clientId, connectionId },
   ));
 
-  let client: MqttClient | null = null;
+  const results = await Promise.allSettled(
+    targetBrokers.map((brokerUrl) => connectToBroker(brokerUrl, topic, connectTimeoutMs, leavePayload)),
+  );
+  const activeClients: MqttClient[] = [];
   const errors: string[] = [];
 
-  for (let i = 0; i < brokers.length; i += 1) {
-    const brokerUrl = brokers[i];
-    try {
-      client = await connectToBroker(
-        brokerUrl,
-        topic,
-        connectTimeoutMs,
-        options.clientId,
-        leavePayload,
-      );
-      break;
-    } catch (err) {
-      errors.push(`${brokerUrl}: ${err instanceof Error ? err.message : String(err)}`);
+  for (let i = 0; i < results.length; i += 1) {
+    const result = results[i];
+    if (result.status === 'fulfilled') {
+      activeClients.push(result.value);
+    } else {
+      const reason = result.reason;
+      errors.push(`${targetBrokers[i]}: ${reason instanceof Error ? reason.message : String(reason)}`);
     }
   }
 
-  if (!client) {
+  if (activeClients.length === 0) {
     throw new Error(`All MQTT brokers failed: ${errors.join('; ')}`);
   }
 
-  const activeClient = client;
   const messageHandlers = new Set<(message: WireMessage, peerId: string) => void>();
   const peerJoinHandlers = new Set<(peerId: string) => void>();
   const peerLeaveHandlers = new Set<(peerId: string) => void>();
@@ -130,11 +151,75 @@ export async function createMqttTransport(
   const textEncoder = new TextEncoder();
   const seenPeers = new Map<string, string | undefined>();
   const seenEnvelopes = new Set<string>();
+  const deadClients = new Set<MqttClient>();
   const MAX_ENVELOPE_BYTES = 65_536;
   const MAX_SEEN_ENVELOPES = 500;
   let disconnected = false;
+  let presenceTimer: ReturnType<typeof setInterval> | null = null;
+  let presenceRetries = 0;
 
-  activeClient.on('message', (incomingTopic, payload) => {
+  const emitError = (err: unknown): void => {
+    const normalized = err instanceof Error ? err : new Error(String(err));
+    for (const handler of errorHandlers) {
+      handler(normalized);
+    }
+  };
+
+  const stopPresenceLoop = (): void => {
+    if (presenceTimer !== null) {
+      clearInterval(presenceTimer);
+      presenceTimer = null;
+    }
+  };
+
+  const publishPresence = (reply: boolean): void => {
+    if (!options.clientId || disconnected) return;
+    void encryptRoomMessage(options.roomId, options.roomSecret, {
+      type: 'join',
+      clientId: options.clientId,
+      connectionId,
+      reply,
+    }).then((envelope) => {
+      if (disconnected) return;
+      const serialized = JSON.stringify(envelope);
+      for (const client of activeClients) {
+        if (client.connected) {
+          client.publish(topic, serialized, { qos: 1 });
+        }
+      }
+    }).catch(() => {
+      // Best-effort presence ping; WebRTC or subsequent messages also discover peers.
+    });
+  };
+
+  const startPresenceLoop = (): void => {
+    if (!options.clientId || disconnected || seenPeers.size > 0) return;
+    stopPresenceLoop();
+    presenceRetries = 0;
+    publishPresence(false);
+    presenceTimer = setInterval(() => {
+      if (disconnected || seenPeers.size > 0 || presenceRetries >= PRESENCE_MAX_RETRIES) {
+        stopPresenceLoop();
+        return;
+      }
+      presenceRetries += 1;
+      publishPresence(false);
+    }, PRESENCE_RETRY_INTERVAL_MS);
+  };
+
+  const clearPeersIfNoneConnected = (): void => {
+    if (activeClients.some((c) => c.connected)) {
+      return;
+    }
+    for (const peerId of seenPeers.keys()) {
+      for (const leaveHandler of peerLeaveHandlers) {
+        leaveHandler(peerId);
+      }
+    }
+    seenPeers.clear();
+  };
+
+  const handleIncomingPayload = (incomingTopic: string, payload: string | Buffer): void => {
     if (disconnected || incomingTopic !== topic) {
       return;
     }
@@ -165,7 +250,10 @@ export async function createMqttTransport(
         }
       }
     }
-    type Payload = (WireMessage | { type: 'leave'; clientId: string }) & { connectionId?: string };
+    type Payload =
+      | (WireMessage & { connectionId?: string })
+      | { type: 'leave'; clientId: string; connectionId?: string }
+      | { type: 'join'; clientId: string; connectionId?: string; reply?: boolean };
     void decryptRoomMessage<Payload>(options.roomId, options.roomSecret, parsed)
       .then((msg) => {
         if (disconnected) {
@@ -183,12 +271,20 @@ export async function createMqttTransport(
           }
           return;
         }
+        stopPresenceLoop();
         const joining = !seenPeers.has(msg.clientId);
+        const isNewConnection = seenPeers.get(msg.clientId) !== msg.connectionId;
         seenPeers.set(msg.clientId, msg.connectionId);
         if (joining) {
           for (const joinHandler of peerJoinHandlers) {
             joinHandler(msg.clientId);
           }
+        }
+        if (msg.type === 'join') {
+          if (isNewConnection && !msg.reply) {
+            publishPresence(true);
+          }
+          return;
         }
         for (const msgHandler of messageHandlers) {
           msgHandler(msg, msg.clientId);
@@ -197,29 +293,52 @@ export async function createMqttTransport(
       .catch(() => {
         // Ignore undecryptable or foreign messages on shared public brokers.
       });
-  });
+  };
 
-  activeClient.on('error', (err) => {
-    if (disconnected) {
-      return;
-    }
-    const normalized = err instanceof Error ? err : new Error(String(err));
-    for (const handler of errorHandlers) {
-      handler(normalized);
-    }
-  });
+  for (const client of activeClients) {
+    let reconnectAttempts = 0;
 
-  activeClient.on('close', () => {
-    if (disconnected) {
-      return;
-    }
-    for (const peerId of seenPeers.keys()) {
-      for (const leaveHandler of peerLeaveHandlers) {
-        leaveHandler(peerId);
+    client.on('message', handleIncomingPayload);
+
+    client.on('connect', () => {
+      if (disconnected) return;
+      reconnectAttempts = 0;
+      client.subscribe(topic, { qos: 1 }, (subErr) => {
+        if (disconnected) return;
+        if (subErr) {
+          emitError(subErr);
+          return;
+        }
+        startPresenceLoop();
+      });
+    });
+
+    client.on('reconnect', () => {
+      if (disconnected) return;
+      reconnectAttempts += 1;
+      if (reconnectAttempts > MQTT_MAX_RECONNECT_ATTEMPTS) {
+        deadClients.add(client);
+        client.end(true);
+        if (deadClients.size >= activeClients.length) {
+          stopPresenceLoop();
+          clearPeersIfNoneConnected();
+          emitError(new Error('MQTT disconnected after reconnect limit'));
+        }
       }
-    }
-    seenPeers.clear();
-  });
+    });
+
+    client.on('error', (err) => {
+      if (disconnected) return;
+      emitError(err);
+    });
+
+    client.on('close', () => {
+      if (disconnected) return;
+      clearPeersIfNoneConnected();
+    });
+  }
+
+  startPresenceLoop();
 
   return {
     kind: 'mqtt',
@@ -227,21 +346,33 @@ export async function createMqttTransport(
       if (disconnected) {
         return;
       }
+      const connectedClients = activeClients.filter((c) => c.connected);
+      if (connectedClients.length === 0) {
+        throw new Error('MQTT transport is not connected');
+      }
       const envelope = await encryptRoomMessage(
         options.roomId,
         options.roomSecret,
         { ...message, connectionId },
       );
       const serialized = JSON.stringify(envelope);
-      await new Promise<void>((resolve, reject) => {
-        activeClient.publish(topic, serialized, { qos: 1 }, (err) => {
-          if (err) {
-            reject(err instanceof Error ? err : new Error(String(err)));
-          } else {
-            resolve();
-          }
-        });
-      });
+      const sendResults = await Promise.allSettled(
+        connectedClients.map((client) => new Promise<void>((resolve, reject) => {
+          client.publish(topic, serialized, { qos: 1 }, (err) => {
+            if (err) {
+              reject(err instanceof Error ? err : new Error(String(err)));
+            } else {
+              resolve();
+            }
+          });
+        })),
+      );
+      if (!sendResults.some((r) => r.status === 'fulfilled')) {
+        const firstErr = sendResults.find((r) => r.status === 'rejected');
+        throw firstErr && firstErr.status === 'rejected'
+          ? firstErr.reason
+          : new Error('MQTT publish failed');
+      }
     },
     onMessage(handler): void {
       messageHandlers.add(handler);
@@ -254,24 +385,31 @@ export async function createMqttTransport(
     },
     onError(handler): void {
       errorHandlers.add(handler);
+      // Surface partial broker failures once a listener attaches.
+      for (const msg of errors) {
+        handler(new Error(msg));
+      }
     },
     async disconnect(): Promise<void> {
       if (disconnected) {
         return;
       }
       disconnected = true;
+      stopPresenceLoop();
       messageHandlers.clear();
       peerJoinHandlers.clear();
       peerLeaveHandlers.clear();
       errorHandlers.clear();
       seenPeers.clear();
       seenEnvelopes.clear();
-      if (leavePayload && activeClient.connected) {
-        activeClient.publish(topic, leavePayload, { qos: 0 });
-      }
-      await new Promise<void>((resolve) => {
-        activeClient.end(true, () => resolve());
-      });
+      await Promise.all(activeClients.map((client) => {
+        if (leavePayload && client.connected) {
+          client.publish(topic, leavePayload, { qos: 0 });
+        }
+        return new Promise<void>((resolve) => {
+          client.end(true, () => resolve());
+        });
+      }));
     },
   };
 }

@@ -11,7 +11,11 @@ import {
 import type { LobbyBrowserStatus } from '../net/lobbyClient.ts';
 import type { LobbyEntry } from '../net/publicLobby.ts';
 import type { RematchStatus } from '../net/sync.ts';
-import type { TransportStatus } from '../net/types.ts';
+import {
+  DEFAULT_MQTT_BROKERS,
+  selectPinnedBrokerIndex,
+  type TransportStatus,
+} from '../net/types.ts';
 import { renderObjectSvg } from '../svg/sprites.ts';
 import { icon } from './art.ts';
 import { button, escapeHtml, shapes, type Selection } from './views.ts';
@@ -115,16 +119,29 @@ export function renderInvitation(ctx: PanelRenderContext): string {
     </div>`;
 }
 
+function activeBrokerUrls(ctx: PanelRenderContext): string[] {
+  const custom = ctx.mqttBrokersDraft
+    .split(',')
+    .map((item) => item.trim())
+    .filter((item) => item.length > 0);
+  if (custom.length > 0) return custom;
+  const idx = ctx.session
+    ? selectPinnedBrokerIndex(ctx.session.roomId, DEFAULT_MQTT_BROKERS.length)
+    : 0;
+  return [DEFAULT_MQTT_BROKERS[idx]];
+}
+
 // Only include fields safe for a player to paste into a bug report.
 export function buildDiagnostics(ctx: PanelRenderContext): string {
   const { session } = ctx;
   const state = session?.sync.getState();
   return JSON.stringify({
-    viewport: [innerWidth, innerHeight],
+    viewport: typeof innerWidth === 'number' ? [innerWidth, innerHeight] : null,
     language: ctx.locale,
     room: session?.roomId,
     role: session?.sync.getLocalRole(),
     transport: session?.transportStatus ?? 'disconnected',
+    mqttBrokers: activeBrokerUrls(ctx),
     peers: session?.greetedPeers.size,
     round: state?.round,
     phase: state?.phase,
@@ -144,6 +161,11 @@ export function buildDiagnostics(ctx: PanelRenderContext): string {
 export function renderDebugContent(ctx: PanelRenderContext): string {
   const msg = getMessages(ctx.locale);
   const ui = getUiCopy(ctx.locale);
+  const selected = new Set(activeBrokerUrls(ctx));
+  const brokerChecks = DEFAULT_MQTT_BROKERS.map((url) => {
+    const label = new URL(url).host;
+    return `<label class="check-row"><input type="checkbox" data-field="mqtt-broker-toggle" value="${escapeHtml(url)}"${selected.has(url) ? ' checked' : ''}>${escapeHtml(label)}</label>`;
+  }).join('');
   return `<div class="stack">
       <pre data-testid="diagnostics">${escapeHtml(buildDiagnostics(ctx))}</pre>
       ${button('copy-debug', ui.copyDebug, 'copy')}
@@ -151,9 +173,11 @@ export function renderDebugContent(ctx: PanelRenderContext): string {
       <label>WebRTC timeout (ms)
         <input type="number" min="50" step="100" data-field="webrtc-timeout" value="${escapeHtml(ctx.webrtcTimeoutDraft)}">
       </label>
-      <label>MQTT WSS brokers
-        <input data-field="mqtt-brokers" value="${escapeHtml(ctx.mqttBrokersDraft)}">
-      </label>
+      <fieldset class="stack">
+        <legend>MQTT WSS brokers</legend>
+        ${brokerChecks}
+        <input data-field="mqtt-brokers" placeholder="Auto (1 pinned per room)" value="${escapeHtml(ctx.mqttBrokersDraft)}">
+      </fieldset>
     </div>`;
 }
 

@@ -15,6 +15,7 @@ import {
   parseInviteParams,
   stripJoinPath,
 } from '../net/invite.ts';
+import { DEFAULT_MQTT_BROKERS } from '../net/types.ts';
 import { githubIcon, icon } from './art.ts';
 import { copyTextWithFallback } from './clipboard.ts';
 import { LobbyController } from './lobbyActions.ts';
@@ -32,6 +33,7 @@ import {
   classifyErrorCode,
   loadStoredRole,
   parseNetworkOverridesFromQuery,
+  resolveConfiguredNetworkSettings,
   saveStoredStarted,
 } from './storage.ts';
 import {
@@ -61,7 +63,7 @@ export function mountApp(root: HTMLElement): () => void {
   let wobbleValue = 10; // 0..25 slider -> wobble = wobbleValue / 10
   let joinInputDraft = '';
   let webrtcTimeoutDraft = String(initialQuery.webrtcTimeoutMs);
-  let mqttBrokersDraft = initialQuery.mqttBrokers.join(', ');
+  let mqttBrokersDraft = initialQuery.mqttBrokersExplicit ? initialQuery.mqttBrokers.join(', ') : '';
   const mqttConnectTimeoutMs = initialQuery.mqttConnectTimeoutMs;
 
   let selection: Selection = { mode: 'idle' };
@@ -513,6 +515,29 @@ export function mountApp(root: HTMLElement): () => void {
 
   function onRootChange(event: Event): void {
     const target = event.target;
+    if (target instanceof HTMLInputElement && target.dataset.field === 'mqtt-broker-toggle') {
+      const checked = [...dialog.querySelectorAll<HTMLInputElement>('[data-field="mqtt-broker-toggle"]:checked')]
+        .map((el) => el.value);
+      const defaults = new Set<string>(DEFAULT_MQTT_BROKERS);
+      const custom = mqttBrokersDraft
+        .split(',')
+        .map((item) => item.trim())
+        .filter((item) => item.length > 0 && !defaults.has(item));
+      const next = [...checked, ...custom];
+      if (next.length === 0) {
+        target.checked = true;
+        return;
+      }
+      mqttBrokersDraft = next.join(', ');
+      const input = dialog.querySelector<HTMLInputElement>('[data-field="mqtt-brokers"]');
+      if (input) input.value = mqttBrokersDraft;
+      if (session) {
+        const net = resolveConfiguredNetworkSettings(webrtcTimeoutDraft, mqttBrokersDraft);
+        session.network.setMqttOptions(net.mqttBrokers, net.mqttConnectAll);
+      }
+      refreshDebug();
+      return;
+    }
     if (target instanceof HTMLSelectElement && isLocale(target.value)) {
       locale = target.value;
       saveStoredLocale(locale);
@@ -534,6 +559,15 @@ export function mountApp(root: HTMLElement): () => void {
       webrtcTimeoutDraft = target.value;
     } else if (target.dataset.field === 'mqtt-brokers') {
       mqttBrokersDraft = target.value;
+      const active = new Set(mqttBrokersDraft.split(',').map((item) => item.trim()).filter(Boolean));
+      for (const box of dialog.querySelectorAll<HTMLInputElement>('[data-field="mqtt-broker-toggle"]')) {
+        box.checked = active.has(box.value);
+      }
+      if (session) {
+        const net = resolveConfiguredNetworkSettings(webrtcTimeoutDraft, mqttBrokersDraft);
+        session.network.setMqttOptions(net.mqttBrokers, net.mqttConnectAll);
+      }
+      refreshDebug();
     }
   }
 

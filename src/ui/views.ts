@@ -54,7 +54,7 @@ export function countdownTag(kind: CountdownKind, sec: number | null | undefined
 
 export interface ConnectingView {
   locale: Locale;
-  method: 'WebRTC' | 'MQTT' | null;
+  method: 'WebRTC' | 'MQTT' | 'WebRTC + MQTT' | null;
   countdownSec: number | null;
   waitingPeer: boolean;
   failed: boolean;

@@ -47,7 +47,7 @@ import {
   type StorageLike,
 } from '../src/i18n/messages.ts';
 import { getHelp } from '../src/i18n/help.ts';
-import { renderPublicBoard } from '../src/ui/panels.ts';
+import { renderDebugContent, renderPublicBoard } from '../src/ui/panels.ts';
 import { renderConnecting, renderMatch, type Selection } from '../src/ui/views.ts';
 import {
   renderBattlefieldSvg,
@@ -82,11 +82,14 @@ import {
   verifyLobbyMessage,
 } from '../src/net/publicLobby.ts';
 import { generateClientId, SyncController } from '../src/net/sync.ts';
-import type {
-  TransportAdapter,
-  TransportKind,
-  TransportStatus,
-  WireMessage,
+import { resolveMqttBrokers } from '../src/net/mqttTransport.ts';
+import {
+  DEFAULT_MQTT_BROKERS,
+  selectPinnedBrokerIndex,
+  type TransportAdapter,
+  type TransportKind,
+  type TransportStatus,
+  type WireMessage,
 } from '../src/net/types.ts';
 
 // ---------------------------------------------------------------------------
@@ -1269,6 +1272,7 @@ interface MockTransportHandle {
   sent: WireMessage[];
   getDisconnected: () => boolean;
   triggerPeerJoin: (peerId: string) => void;
+  triggerPeerLeave: (peerId: string) => void;
   deliverMessage: (msg: WireMessage, peerId: string) => void;
 }
 
@@ -1299,7 +1303,6 @@ function createMockTransport(kind: TransportKind): MockTransportHandle {
     },
     disconnect: async () => {
       disconnected = true;
-      void leaveHandler;
       void errorHandler;
     },
   };
@@ -1310,6 +1313,9 @@ function createMockTransport(kind: TransportKind): MockTransportHandle {
     getDisconnected: () => disconnected,
     triggerPeerJoin: (peerId) => {
       joinHandler?.(peerId);
+    },
+    triggerPeerLeave: (peerId) => {
+      leaveHandler?.(peerId);
     },
     deliverMessage: (msg, peerId) => {
       msgHandler?.(msg, peerId);
@@ -1323,12 +1329,14 @@ function waitMs(ms: number): Promise<void> {
   });
 }
 
-test('NetworkManager falls back to MQTT after WebRTC timeout and supports WebRTC connect + manual switch', async () => {
-  // 1) WebRTC timeout -> MQTT fallback
+test('NetworkManager waits for both transports, starts WebRTC grace window on MQTT peer, and supports manual switch', async () => {
+  // 1) Idle room keeps both WebRTC and MQTT open past webrtcTimeoutMs; fallback starts only after MQTT peer arrives
   const webrtcMock1 = createMockTransport('webrtc');
   const mqttMock1 = createMockTransport('mqtt');
   const statuses1: TransportStatus[] = [];
+  const standbyEvents1: boolean[] = [];
   const received1: WireMessage[] = [];
+  const joined1: string[] = [];
 
   const mgr1 = new NetworkManager({
     roomId: 'room-mgr-timeout',
@@ -1340,18 +1348,32 @@ test('NetworkManager falls back to MQTT after WebRTC timeout and supports WebRTC
     },
   });
   mgr1.onStatusChange((s) => statuses1.push(s));
+  mgr1.onStandbyMqttChange((ready) => standbyEvents1.push(ready));
   mgr1.onMessage((m) => received1.push(m));
+  mgr1.onPeerJoin((p) => joined1.push(p));
 
   await mgr1.connect();
   assert.equal(mgr1.getStatus(), 'connecting_webrtc');
   assert.equal(mgr1.getActiveTransportKind(), 'webrtc');
+  assert.equal(mgr1.isStandbyMqttReady(), true);
+  assert.deepEqual(standbyEvents1, [true]);
 
+  // Waiting alone in the room must NOT tear down WebRTC
   await waitMs(90);
-  assert.equal(mgr1.getStatus(), 'connected_mqtt');
-  assert.equal(mgr1.getActiveTransportKind(), 'mqtt');
-  assert.equal(webrtcMock1.getDisconnected(), true);
-  assert.deepEqual(statuses1, ['connecting_webrtc', 'falling_back_mqtt', 'connected_mqtt']);
+  assert.equal(mgr1.getStatus(), 'connecting_webrtc');
+  assert.equal(mgr1.getActiveTransportKind(), 'webrtc');
+  assert.equal(webrtcMock1.getDisconnected(), false);
+  assert.equal(mqttMock1.getDisconnected(), false);
 
+  // If the MQTT peer leaves before timeout expires, fallback is canceled and WebRTC stays open
+  mqttMock1.triggerPeerJoin('transient-peer');
+  await waitMs(15);
+  mqttMock1.triggerPeerLeave('transient-peer');
+  await waitMs(60);
+  assert.equal(mgr1.getStatus(), 'connecting_webrtc');
+  assert.equal(webrtcMock1.getDisconnected(), false);
+
+  // Once a peer stays on MQTT without WebRTC joining, promote standby MQTT and replay buffered messages
   const sampleMsg: WireMessage = {
     type: 'hello',
     clientId: 'peer-a',
@@ -1359,18 +1381,30 @@ test('NetworkManager falls back to MQTT after WebRTC timeout and supports WebRTC
     round: 1,
     stateHash: 'a'.repeat(64),
   };
+  mqttMock1.triggerPeerJoin('mqtt-peer');
+  mqttMock1.deliverMessage(sampleMsg, 'mqtt-peer');
+  assert.equal(mgr1.getStatus(), 'connecting_webrtc');
+
+  await waitMs(90);
+  assert.equal(mgr1.getStatus(), 'connected_mqtt');
+  assert.equal(mgr1.getActiveTransportKind(), 'mqtt');
+  assert.equal(webrtcMock1.getDisconnected(), true);
+  assert.deepEqual(statuses1, ['connecting_webrtc', 'falling_back_mqtt', 'connected_mqtt']);
+  assert.deepEqual(standbyEvents1, [true, false]);
+  assert.deepEqual(joined1, ['mqtt-peer']);
+  assert.equal(received1.length, 1);
+
   await mgr1.send(sampleMsg);
   assert.equal(mqttMock1.sent.length, 1);
-  mqttMock1.deliverMessage(sampleMsg, 'mqtt-peer');
-  assert.equal(received1.length, 1);
 
   await mgr1.disconnect();
   assert.equal(mgr1.getStatus(), 'disconnected');
   assert.equal(mqttMock1.getDisconnected(), true);
 
-  // 2) WebRTC joins before timeout -> cancels fallback; manual switchToMqtt works
+  // 2) WebRTC joins during grace window -> cancels fallback and closes standby MQTT; manual switchToMqtt works
   const webrtcMock2 = createMockTransport('webrtc');
   const mqttMock2 = createMockTransport('mqtt');
+  const mqttMock2Fallback = createMockTransport('mqtt');
   let mqttCreatedCount = 0;
 
   const mgr2 = new NetworkManager({
@@ -1381,25 +1415,47 @@ test('NetworkManager falls back to MQTT after WebRTC timeout and supports WebRTC
       createWebRtcTransport: () => webrtcMock2.adapter,
       createMqttTransport: () => {
         mqttCreatedCount += 1;
-        return mqttMock2.adapter;
+        return mqttCreatedCount === 1 ? mqttMock2.adapter : mqttMock2Fallback.adapter;
       },
     },
   });
 
   await mgr2.connect();
+  await waitMs(10);
+  assert.equal(mqttCreatedCount, 1);
+  mqttMock2.triggerPeerJoin('mqtt-peer-2');
   webrtcMock2.triggerPeerJoin('rtc-peer-2');
   assert.equal(mgr2.getStatus(), 'connected_webrtc');
+  assert.equal(mqttMock2.getDisconnected(), true);
 
   await waitMs(100);
   assert.equal(mgr2.getStatus(), 'connected_webrtc');
-  assert.equal(mqttCreatedCount, 0);
+  assert.equal(mqttCreatedCount, 1);
 
   await mgr2.switchToMqtt();
   assert.equal(mgr2.getStatus(), 'connected_mqtt');
   assert.equal(mgr2.getActiveTransportKind(), 'mqtt');
   assert.equal(webrtcMock2.getDisconnected(), true);
-  assert.equal(mqttCreatedCount, 1);
+  assert.equal(mqttCreatedCount, 2);
   await mgr2.disconnect();
+
+  // 3) If WebRTC initialization throws, promote standby MQTT immediately without waiting
+  const mqttMock3 = createMockTransport('mqtt');
+  const mgr3 = new NetworkManager({
+    roomId: 'room-mgr-no-rtc',
+    roomSecret: 'secret-mgr',
+    webrtcTimeoutMs: 10_000,
+    factories: {
+      createWebRtcTransport: () => {
+        throw new Error('WebRTC unavailable');
+      },
+      createMqttTransport: () => mqttMock3.adapter,
+    },
+  });
+  await mgr3.connect();
+  assert.equal(mgr3.getStatus(), 'connected_mqtt');
+  assert.equal(mgr3.getActiveTransportKind(), 'mqtt');
+  await mgr3.disconnect();
 });
 
 test('invite URL build/parse round-trip and QR SVG generation', async () => {
@@ -1574,6 +1630,7 @@ test('regression: SyncController rejects cross-room sync_state even with valid s
 
 test('regression: NetworkManager ignores late WebRTC onPeerJoin during async teardown', async () => {
   let rtcJoinHandler: ((peerId: string) => void) | null = null;
+  let mqttJoinHandler: ((peerId: string) => void) | null = null;
   let mqttMsgHandler: ((msg: WireMessage, peerId: string) => void) | null = null;
   const statuses: TransportStatus[] = [];
 
@@ -1599,7 +1656,9 @@ test('regression: NetworkManager ignores late WebRTC onPeerJoin during async tea
     onMessage: (h) => {
       mqttMsgHandler = h;
     },
-    onPeerJoin: () => undefined,
+    onPeerJoin: (h) => {
+      mqttJoinHandler = h;
+    },
     onPeerLeave: () => undefined,
     onError: () => undefined,
     disconnect: async () => undefined,
@@ -1620,6 +1679,9 @@ test('regression: NetworkManager ignores late WebRTC onPeerJoin during async tea
   mgr.onStatusChange((s) => statuses.push(s));
 
   await mgr.connect();
+  await waitMs(10);
+  const triggerMqttJoin = mqttJoinHandler as ((peerId: string) => void) | null;
+  triggerMqttJoin?.('mqtt-peer');
   await waitMs(90);
 
   assert.deepEqual(statuses, ['connecting_webrtc', 'falling_back_mqtt', 'connected_mqtt']);
@@ -2123,6 +2185,58 @@ test('renderPublicBoard shows short code and locale without exposing roomSecret 
   assert.ok(html.includes('繁'));
   assert.ok(html.includes('wp-a1b2c3d4e5f6'));
   assert.ok(!html.includes(secret));
+});
+
+test('MQTT broker pinning spreads rooms across all brokers and defaults to 1 unless multi-broker is selected', () => {
+  const seen = new Set<number>();
+  for (let i = 0; i < 60; i += 1) {
+    const id = `wp-room-${i}`;
+    const idx = selectPinnedBrokerIndex(id, DEFAULT_MQTT_BROKERS.length);
+    assert.ok(idx >= 0 && idx < DEFAULT_MQTT_BROKERS.length);
+    assert.equal(idx, selectPinnedBrokerIndex(id, DEFAULT_MQTT_BROKERS.length));
+    seen.add(idx);
+  }
+  assert.equal(seen.size, DEFAULT_MQTT_BROKERS.length);
+
+  const single = resolveMqttBrokers('wp-room-pinned', DEFAULT_MQTT_BROKERS, false);
+  assert.equal(single.length, 1);
+  assert.equal(single[0], DEFAULT_MQTT_BROKERS[selectPinnedBrokerIndex('wp-room-pinned', DEFAULT_MQTT_BROKERS.length)]);
+
+  const overridden = resolveMqttBrokers('wp-room-pinned', DEFAULT_MQTT_BROKERS, false, 2);
+  assert.deepEqual(overridden, [DEFAULT_MQTT_BROKERS[2]]);
+
+  const multi = resolveMqttBrokers('wp-room-pinned', DEFAULT_MQTT_BROKERS, true);
+  assert.deepEqual(multi, [...DEFAULT_MQTT_BROKERS]);
+
+  const debugDefault = renderDebugContent({
+    locale: 'en',
+    wobbleValue: 10,
+    joinInputDraft: '',
+    webrtcTimeoutDraft: '10000',
+    mqttBrokersDraft: '',
+    selection: { mode: 'idle' },
+    lastError: '',
+    inviteCopied: false,
+    publicStatus: 'idle',
+    publicEntries: [],
+    session: null,
+  });
+  assert.equal(debugDefault.match(/data-field="mqtt-broker-toggle"[^>]* checked/g)?.length, 1);
+
+  const debugAll = renderDebugContent({
+    locale: 'en',
+    wobbleValue: 10,
+    joinInputDraft: '',
+    webrtcTimeoutDraft: '10000',
+    mqttBrokersDraft: DEFAULT_MQTT_BROKERS.join(', '),
+    selection: { mode: 'idle' },
+    lastError: '',
+    inviteCopied: false,
+    publicStatus: 'idle',
+    publicEntries: [],
+    session: null,
+  });
+  assert.equal(debugAll.match(/data-field="mqtt-broker-toggle"[^>]* checked/g)?.length, 3);
 });
 
 // ---------------------------------------------------------------------------

@@ -16,17 +16,29 @@ export class NetworkManager {
   private status: TransportStatus = 'disconnected';
   private activeTransport: TransportAdapter | null = null;
   private activeTransportToken = 0;
+  private standbyMqtt: TransportAdapter | null = null;
+  private standbyMqttToken = 0;
+  private standbyMqttPromise: Promise<TransportAdapter | null> | null = null;
+  private standbyMqttError: Error | null = null;
+  private pendingMqttPeers = new Set<string>();
+  private pendingMqttMessages: Array<{ message: WireMessage; peerId: string }> = [];
   private webrtcFallbackTimer: ReturnType<typeof setTimeout> | null = null;
   private connectionEpoch = 0;
 
   private readonly messageHandlers = new Set<(message: WireMessage, peerId: string) => void>();
   private readonly statusHandlers = new Set<(status: TransportStatus) => void>();
+  private readonly standbyMqttHandlers = new Set<(ready: boolean) => void>();
   private readonly peerJoinHandlers = new Set<(peerId: string) => void>();
   private readonly peerLeaveHandlers = new Set<(peerId: string) => void>();
   private readonly errorHandlers = new Set<(error: Error) => void>();
 
   constructor(config: NetworkConfig) {
-    this.config = config;
+    this.config = { ...config };
+  }
+
+  setMqttOptions(brokers: readonly string[], connectAll: boolean): void {
+    this.config.mqttBrokers = brokers;
+    this.config.mqttConnectAll = connectAll;
   }
 
   getStatus(): TransportStatus {
@@ -40,6 +52,15 @@ export class NetworkManager {
   onMessage(handler: (message: WireMessage, peerId: string) => void): () => void {
     this.messageHandlers.add(handler);
     return () => this.messageHandlers.delete(handler);
+  }
+
+  isStandbyMqttReady(): boolean {
+    return this.standbyMqtt !== null;
+  }
+
+  onStandbyMqttChange(handler: (ready: boolean) => void): () => void {
+    this.standbyMqttHandlers.add(handler);
+    return () => this.standbyMqttHandlers.delete(handler);
   }
 
   onStatusChange(handler: (status: TransportStatus) => void): () => void {
@@ -66,17 +87,19 @@ export class NetworkManager {
     this.connectionEpoch += 1;
     const epoch = this.connectionEpoch;
     this.clearFallbackTimer();
-    await this.teardownActiveTransport();
+    await this.teardownAllTransports();
     if (epoch !== this.connectionEpoch) {
       return;
     }
 
     this.setStatus('connecting_webrtc');
-    const webrtcTimeoutMs = this.config.webrtcTimeoutMs ?? DEFAULT_WEBRTC_TIMEOUT_MS;
+    // Keep both WebRTC and MQTT listening after room creation; only start the
+    // fallback countdown once a peer is actually seen on MQTT.
+    this.startStandbyMqtt(epoch);
 
     try {
       const factory = await this.resolveWebRtcFactory();
-      if (epoch !== this.connectionEpoch) {
+      if (epoch !== this.connectionEpoch || this.status !== 'connecting_webrtc') {
         return;
       }
 
@@ -86,19 +109,15 @@ export class NetworkManager {
         appId: this.config.webrtcAppId,
       });
 
-      if (epoch !== this.connectionEpoch) {
+      if (epoch !== this.connectionEpoch || this.status !== 'connecting_webrtc') {
         await transport.disconnect();
         return;
       }
 
       this.attachTransport(transport, epoch);
-
-      this.webrtcFallbackTimer = setTimeout(() => {
-        if (epoch !== this.connectionEpoch || this.status !== 'connecting_webrtc') {
-          return;
-        }
-        void this.activateMqttFallback(epoch);
-      }, webrtcTimeoutMs);
+      if (this.pendingMqttPeers.size > 0) {
+        this.startFallbackTimer(epoch);
+      }
     } catch (err) {
       this.emitError(err instanceof Error ? err : new Error(String(err)));
       if (epoch === this.connectionEpoch) {
@@ -113,6 +132,7 @@ export class NetworkManager {
     }
     this.connectionEpoch += 1;
     const epoch = this.connectionEpoch;
+    await this.teardownStandbyMqtt();
     await this.activateMqttFallback(epoch);
   }
 
@@ -126,8 +146,110 @@ export class NetworkManager {
   async disconnect(): Promise<void> {
     this.connectionEpoch += 1;
     this.clearFallbackTimer();
-    await this.teardownActiveTransport();
+    await this.teardownAllTransports();
     this.setStatus('disconnected');
+  }
+
+  private startStandbyMqtt(epoch: number): void {
+    this.standbyMqttError = null;
+    const promise = (async (): Promise<TransportAdapter | null> => {
+      try {
+        const factory = await this.resolveMqttFactory();
+        if (
+          epoch !== this.connectionEpoch ||
+          (this.status !== 'connecting_webrtc' && this.status !== 'falling_back_mqtt')
+        ) {
+          return null;
+        }
+
+        const transport = await factory({
+          roomId: this.config.roomId,
+          roomSecret: this.config.roomSecret,
+          brokers: this.config.mqttBrokers ?? DEFAULT_MQTT_BROKERS,
+          connectAll: this.config.mqttConnectAll,
+          brokerIndex: this.config.mqttBrokerIndex,
+          connectTimeoutMs:
+            this.config.mqttConnectTimeoutMs ?? DEFAULT_MQTT_CONNECT_TIMEOUT_MS,
+          clientId: this.config.clientId,
+        });
+
+        if (
+          epoch !== this.connectionEpoch ||
+          (this.status !== 'connecting_webrtc' && this.status !== 'falling_back_mqtt')
+        ) {
+          await transport.disconnect();
+          return null;
+        }
+
+        if (this.status === 'falling_back_mqtt') {
+          return transport;
+        }
+
+        this.standbyMqtt = transport;
+        const token = ++this.standbyMqttToken;
+        const isCurrent = (): boolean =>
+          epoch === this.connectionEpoch &&
+          token === this.standbyMqttToken &&
+          this.status === 'connecting_webrtc';
+
+        transport.onMessage((message, peerId) => {
+          if (!isCurrent()) return;
+          if (this.pendingMqttMessages.length >= 50) {
+            this.pendingMqttMessages.shift();
+          }
+          this.pendingMqttMessages.push({ message, peerId });
+          this.pendingMqttPeers.add(peerId);
+          this.startFallbackTimer(epoch);
+        });
+
+        transport.onPeerJoin((peerId) => {
+          if (!isCurrent()) return;
+          this.pendingMqttPeers.add(peerId);
+          this.startFallbackTimer(epoch);
+        });
+
+        transport.onPeerLeave((peerId) => {
+          if (!isCurrent()) return;
+          this.pendingMqttPeers.delete(peerId);
+          this.pendingMqttMessages = this.pendingMqttMessages.filter(
+            (entry) => entry.peerId !== peerId,
+          );
+          if (this.pendingMqttPeers.size === 0) {
+            this.clearFallbackTimer();
+          }
+        });
+
+        transport.onError((error) => {
+          if (!isCurrent()) return;
+          this.emitError(error);
+        });
+
+        this.emitStandbyMqtt(true);
+        return transport;
+      } catch (err) {
+        if (epoch === this.connectionEpoch && this.status === 'connecting_webrtc') {
+          const normalized = err instanceof Error ? err : new Error(String(err));
+          this.standbyMqttError = normalized;
+          this.emitError(normalized);
+        }
+        return null;
+      }
+    })();
+    this.standbyMqttPromise = promise;
+  }
+
+  private startFallbackTimer(epoch: number): void {
+    if (this.webrtcFallbackTimer !== null || this.status !== 'connecting_webrtc') {
+      return;
+    }
+    const webrtcTimeoutMs = this.config.webrtcTimeoutMs ?? DEFAULT_WEBRTC_TIMEOUT_MS;
+    this.webrtcFallbackTimer = setTimeout(() => {
+      this.webrtcFallbackTimer = null;
+      if (epoch !== this.connectionEpoch || this.status !== 'connecting_webrtc') {
+        return;
+      }
+      void this.activateMqttFallback(epoch);
+    }, webrtcTimeoutMs);
   }
 
   private async activateMqttFallback(epoch: number): Promise<void> {
@@ -142,27 +264,79 @@ export class NetworkManager {
     }
 
     try {
-      const factory = await this.resolveMqttFactory();
+      let transport = this.standbyMqtt;
+      if (!transport && this.standbyMqttPromise) {
+        transport = await this.standbyMqttPromise;
+      }
       if (epoch !== this.connectionEpoch) {
+        if (transport && transport === this.standbyMqtt) {
+          await this.teardownStandbyMqtt();
+        } else if (transport) {
+          await transport.disconnect();
+        }
         return;
       }
 
-      const transport = await factory({
-        roomId: this.config.roomId,
-        roomSecret: this.config.roomSecret,
-        brokers: this.config.mqttBrokers ?? DEFAULT_MQTT_BROKERS,
-        connectTimeoutMs:
-          this.config.mqttConnectTimeoutMs ?? DEFAULT_MQTT_CONNECT_TIMEOUT_MS,
-        clientId: this.config.clientId,
-      });
+      const bufferedPeers = [...this.pendingMqttPeers];
+      const bufferedMessages = [...this.pendingMqttMessages];
+      this.pendingMqttPeers.clear();
+      this.pendingMqttMessages.length = 0;
 
-      if (epoch !== this.connectionEpoch) {
-        await transport.disconnect();
-        return;
+      if (transport) {
+        // Detach standby listeners before promoting to the active transport.
+        const wasStandby = this.standbyMqtt !== null;
+        this.standbyMqttToken += 1;
+        this.standbyMqtt = null;
+        this.standbyMqttPromise = null;
+        if (wasStandby) this.emitStandbyMqtt(false);
+      } else {
+        if (this.standbyMqttError) {
+          const err = this.standbyMqttError;
+          this.standbyMqttError = null;
+          this.standbyMqttPromise = null;
+          throw err;
+        }
+        const factory = await this.resolveMqttFactory();
+        if (epoch !== this.connectionEpoch) {
+          return;
+        }
+
+        transport = await factory({
+          roomId: this.config.roomId,
+          roomSecret: this.config.roomSecret,
+          brokers: this.config.mqttBrokers ?? DEFAULT_MQTT_BROKERS,
+          connectAll: this.config.mqttConnectAll,
+          brokerIndex: this.config.mqttBrokerIndex,
+          connectTimeoutMs:
+            this.config.mqttConnectTimeoutMs ?? DEFAULT_MQTT_CONNECT_TIMEOUT_MS,
+          clientId: this.config.clientId,
+        });
+
+        if (epoch !== this.connectionEpoch) {
+          await transport.disconnect();
+          return;
+        }
       }
 
       this.attachTransport(transport, epoch);
       this.setStatus('connected_mqtt');
+
+      for (const peerId of bufferedPeers) {
+        if (epoch !== this.connectionEpoch) {
+          return;
+        }
+        for (const handler of this.peerJoinHandlers) {
+          handler(peerId);
+        }
+      }
+      for (const { message, peerId } of bufferedMessages) {
+        if (epoch !== this.connectionEpoch) {
+          return;
+        }
+        for (const handler of this.messageHandlers) {
+          handler(message, peerId);
+        }
+      }
     } catch (err) {
       if (epoch !== this.connectionEpoch) {
         return;
@@ -191,6 +365,7 @@ export class NetworkManager {
       }
       if (transport.kind === 'webrtc' && this.status === 'connecting_webrtc') {
         this.clearFallbackTimer();
+        void this.teardownStandbyMqtt();
         this.setStatus('connected_webrtc');
       }
       for (const handler of this.peerJoinHandlers) {
@@ -247,6 +422,24 @@ export class NetworkManager {
     }
   }
 
+  private async teardownStandbyMqtt(): Promise<void> {
+    this.standbyMqttToken += 1;
+    this.pendingMqttPeers.clear();
+    this.pendingMqttMessages.length = 0;
+    this.standbyMqttPromise = null;
+    this.standbyMqttError = null;
+    const transport = this.standbyMqtt;
+    this.standbyMqtt = null;
+    if (transport) {
+      this.emitStandbyMqtt(false);
+      await transport.disconnect();
+    }
+  }
+
+  private async teardownAllTransports(): Promise<void> {
+    await Promise.all([this.teardownActiveTransport(), this.teardownStandbyMqtt()]);
+  }
+
   private setStatus(nextStatus: TransportStatus): void {
     if (this.status === nextStatus) {
       return;
@@ -254,6 +447,12 @@ export class NetworkManager {
     this.status = nextStatus;
     for (const handler of this.statusHandlers) {
       handler(nextStatus);
+    }
+  }
+
+  private emitStandbyMqtt(ready: boolean): void {
+    for (const handler of this.standbyMqttHandlers) {
+      handler(ready);
     }
   }
 

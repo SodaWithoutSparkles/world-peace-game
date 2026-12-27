@@ -154,6 +154,7 @@ export function parseNetworkOverridesFromQuery(): {
   webrtcTimeoutMs: number;
   mqttConnectTimeoutMs: number;
   mqttBrokers: string[];
+  mqttBrokersExplicit: boolean;
 } {
   const params = typeof window !== 'undefined'
     ? new URLSearchParams(window.location.search)
@@ -181,6 +182,7 @@ export function parseNetworkOverridesFromQuery(): {
     webrtcTimeoutMs,
     mqttConnectTimeoutMs,
     mqttBrokers: parsedBrokers.length > 0 ? parsedBrokers : [...DEFAULT_MQTT_BROKERS],
+    mqttBrokersExplicit: parsedBrokers.length > 0,
   };
 }
 
@@ -190,6 +192,7 @@ export function resolveConfiguredNetworkSettings(
 ): {
   webrtcTimeoutMs: number;
   mqttBrokers: string[];
+  mqttConnectAll: boolean;
 } {
   const parsedTimeout = Number(webrtcTimeoutDraft.trim());
   const webrtcTimeoutMs =
@@ -205,6 +208,7 @@ export function resolveConfiguredNetworkSettings(
   return {
     webrtcTimeoutMs,
     mqttBrokers: brokers.length > 0 ? brokers : [...DEFAULT_MQTT_BROKERS],
+    mqttConnectAll: brokers.length > 1,
   };
 }
 

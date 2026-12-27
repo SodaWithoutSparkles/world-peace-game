@@ -9,6 +9,17 @@ export const DEFAULT_MQTT_BROKERS = [
   'wss://test.mosquitto.org:8081/mqtt',
 ] as const;
 
+// Deterministically spread rooms across brokers so host and joiner agree on
+// the same single broker without routing every room to index 0.
+export function selectPinnedBrokerIndex(roomId: string, count: number): number {
+  if (count <= 1) return 0;
+  let hash = 0;
+  for (let i = 0; i < roomId.length; i += 1) {
+    hash = ((hash << 5) - hash + roomId.charCodeAt(i)) | 0;
+  }
+  return (hash >>> 0) % count;
+}
+
 export type TransportKind = 'webrtc' | 'mqtt';
 
 export type TransportStatus =
@@ -97,6 +108,8 @@ export interface MqttTransportOptions {
   roomId: string;
   roomSecret: string;
   brokers?: readonly string[];
+  connectAll?: boolean;
+  brokerIndex?: number;
   connectTimeoutMs?: number;
   clientId?: string;
 }
@@ -120,6 +133,8 @@ export interface NetworkConfig {
   webrtcTimeoutMs?: number;
   mqttConnectTimeoutMs?: number;
   mqttBrokers?: readonly string[];
+  mqttConnectAll?: boolean;
+  mqttBrokerIndex?: number;
   webrtcAppId?: string;
   clientId?: string;
   factories?: TransportFactories;
