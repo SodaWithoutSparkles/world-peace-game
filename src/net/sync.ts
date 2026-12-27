@@ -30,7 +30,7 @@ export interface SyncControllerOptions {
   localClientId?: string;
   strictPeerLock?: boolean;
   sendMessage: (message: WireMessage) => Promise<void> | void;
-  onStateChange?: (state: GameState, stateHash: string) => void;
+  onStateChange?: (state: GameState, stateHash: string, op?: GameOp) => void;
   onRoleChange?: (role: PlayerId) => void;
   onRematchChange?: () => void;
   onError?: (error: Error) => void;
@@ -51,7 +51,7 @@ export class SyncController {
   private readonly onRematchChange?: () => void;
   private distinctRoleHandshakeCompleted = false;
   private readonly sendMessageFn: (message: WireMessage) => Promise<void> | void;
-  private readonly onStateChangeFn?: (state: GameState, stateHash: string) => void;
+  private readonly onStateChangeFn?: (state: GameState, stateHash: string, op?: GameOp) => void;
   private readonly onRoleChangeFn?: (role: PlayerId) => void;
   private readonly onErrorFn?: (error: Error) => void;
   private queue: Promise<void> = Promise.resolve();
@@ -209,7 +209,7 @@ export class SyncController {
       this.localState = nextState;
       this.localHash = nextHash;
       this.seq += 1;
-      this.onStateChangeFn?.(nextState, nextHash);
+      this.onStateChangeFn?.(nextState, nextHash, op);
       outgoing.push({
         type: 'delta',
         matchId: this.matchId,
@@ -312,6 +312,7 @@ export class SyncController {
 
   private startMatch(id: string, state: GameState, hash: string): void {
     this.matchId = id;
+    this.maxRemoteDeltaSeq = 0;
     this.clearRematch();
     this.localState = state;
     this.localHash = hash;
@@ -356,12 +357,18 @@ export class SyncController {
     if (changingMatch) {
       // A reloaded tab starts with no match ID. Send it the active game even
       // if both boards are empty and their state hashes happen to match.
-      if (!msg.matchId && (msg.type === 'hello' || msg.type === 'sync_request')) {
+      if (
+        !msg.matchId &&
+        (msg.type === 'hello' ||
+          msg.type === 'sync_request' ||
+          msg.type === 'delta' ||
+          msg.type === 'heartbeat_hash')
+      ) {
         outgoing.push(this.buildSyncState(localHash));
         return;
       }
       const rejoining = !this.matchId && this.localState.round === 1 &&
-        this.localState.phase === 'rps_commit' && !this.localState.commits[this.localRole];
+        this.localState.actionCount === 0 && this.localState.phase === 'rps_commit';
       const agreed = this.rematchStatus === 'accepted' && msg.matchId === this.requestId;
       if (!msg.matchId || (!agreed && !rejoining)) return;
       if (msg.type !== 'sync_state') {
@@ -473,7 +480,13 @@ export class SyncController {
       return;
     }
 
-    if (!Number.isSafeInteger(msg.seq) || msg.seq < 1 || msg.seq <= this.maxRemoteDeltaSeq) {
+    if (
+      !Number.isSafeInteger(msg.seq) ||
+      msg.seq < 1 ||
+      (msg.seq <= this.maxRemoteDeltaSeq &&
+        msg.prevHash !== localHash &&
+        !canApplyCommutativeDelta(this.localState, msg))
+    ) {
       return;
     }
 
@@ -487,12 +500,12 @@ export class SyncController {
         }
         this.localState = nextState;
         this.localHash = nextHash;
-        this.maxRemoteDeltaSeq = msg.seq;
+        this.maxRemoteDeltaSeq = Math.max(this.maxRemoteDeltaSeq, msg.seq);
         this.distinctRoleHandshakeCompleted = true;
         if (this.strictPeerLock && this.peerClientId === null) {
           this.peerClientId = msg.clientId;
         }
-        this.onStateChangeFn?.(nextState, nextHash);
+        this.onStateChangeFn?.(nextState, nextHash, msg.op);
       } catch (err) {
         this.onErrorFn?.(err instanceof Error ? err : new Error(String(err)));
         outgoing.push(this.buildSyncRequest(localHash));
@@ -506,12 +519,12 @@ export class SyncController {
         const nextHash = await computeStateHash(nextState);
         this.localState = nextState;
         this.localHash = nextHash;
-        this.maxRemoteDeltaSeq = msg.seq;
+        this.maxRemoteDeltaSeq = Math.max(this.maxRemoteDeltaSeq, msg.seq);
         this.distinctRoleHandshakeCompleted = true;
         if (this.strictPeerLock && this.peerClientId === null) {
           this.peerClientId = msg.clientId;
         }
-        this.onStateChangeFn?.(nextState, nextHash);
+        this.onStateChangeFn?.(nextState, nextHash, msg.op);
         outgoing.push(this.buildHeartbeat(nextHash));
       } catch (err) {
         this.onErrorFn?.(err instanceof Error ? err : new Error(String(err)));

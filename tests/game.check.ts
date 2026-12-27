@@ -50,6 +50,11 @@ import { getHelp } from '../src/i18n/help.ts';
 import { renderDebugContent, renderPublicBoard } from '../src/ui/panels.ts';
 import { renderConnecting, renderMatch, type Selection } from '../src/ui/views.ts';
 import {
+  attackFxDurationMs,
+  buildAttackFx,
+  renderAttackFx,
+} from '../src/svg/attackFx.ts';
+import {
   renderBattlefieldSvg,
   renderLogoSvg,
   renderObjectSvg,
@@ -2237,6 +2242,247 @@ test('MQTT broker pinning spreads rooms across all brokers and defaults to 1 unl
     session: null,
   });
   assert.equal(debugAll.match(/data-field="mqtt-broker-toggle"[^>]* checked/g)?.length, 3);
+});
+
+test('attack FX builds accurate gun and bomb carryover animations and renders SVG overlay', async () => {
+  let state = createInitialGameState('room-fx');
+  state = await buildCompleteCastle(state, 'P1');
+  state = await buildCompleteCastle(state, 'P2');
+  state = await winRoundAndAct(state, 'P1', { type: 'place_object', objectType: 'gun', slot: 0, seed: 11 });
+  const gunId = state.players.P1.objects[0].id;
+  state = await winRoundAndAct(state, 'P1', { type: 'place_object', objectType: 'bomb', slot: 1, seed: 12 });
+  const bombId = state.players.P1.objects.find((o) => o.slot === 1)!.id;
+  state = await winRoundAndAct(state, 'P1', { type: 'upgrade_object', objectId: bombId }); // Lv2 -> 3 dmg
+  state = await winRoundAndAct(state, 'P2', { type: 'place_object', objectType: 'wall', slot: 0, seed: 21 });
+  const wallId = state.players.P2.objects[0].id;
+  state = await winRoundAndAct(state, 'P2', { type: 'place_object', objectType: 'shield', slot: 1, seed: 22 });
+  const shieldId = state.players.P2.objects.find((o) => o.slot === 1)!.id;
+
+  // Gun attack -> single target, no splash
+  const gunReady = await playRpsRound(state, 'paper', 'rock');
+  const gunOp = { type: 'action' as const, playerId: 'P1' as const, action: { type: 'attack' as const, attackerObjectId: gunId, targetObjectId: wallId } };
+  const afterGun = applyPlayerAction(gunReady, 'P1', gunOp.action);
+  const gunFx = buildAttackFx(gunReady, afterGun, gunOp, 1000);
+  assert.ok(gunFx);
+  assert.equal(gunFx.weapon, 'gun');
+  assert.equal(gunFx.primary.kind, 'object');
+  assert.equal(gunFx.primary.slot, 0);
+  assert.equal(gunFx.primary.damage, 1);
+  assert.equal(gunFx.splash.length, 0);
+
+  const gunSvg = renderAttackFx(gunFx, { localRole: 'P2', portrait: false, wobble: 1 });
+  assert.ok(gunSvg.includes('class="fx-layer"'));
+  assert.ok(gunSvg.includes('<animateMotion'));
+  assert.ok(gunSvg.includes('>-1</text>'));
+
+  const boardWithFx = renderBattlefieldSvg(afterGun, { localRole: 'P2', overlaySvg: gunSvg });
+  assert.ok(boardWithFx.includes('class="fx-layer"') && boardWithFx.endsWith('</svg>'));
+
+  // Reduced motion omits flying <animateMotion> while keeping static trail/impact
+  const reducedSvg = renderAttackFx(gunFx, { localRole: 'P2', portrait: true, wobble: 1, reducedMotion: true });
+  assert.ok(!reducedSvg.includes('<animateMotion'));
+  assert.ok(reducedSvg.includes('>-1</text>'));
+
+  // Expired elapsedMs returns empty string
+  assert.equal(
+    renderAttackFx(gunFx, { localRole: 'P2', portrait: false, wobble: 1, elapsedMs: attackFxDurationMs(gunFx) }),
+    '',
+  );
+
+  // Bomb attack (3 dmg) destroys wall (1 HP left) and splashes 2 dmg onto shield (2 HP -> destroyed)
+  const bombReady = await playRpsRound(afterGun, 'paper', 'rock');
+  const bombOp = { type: 'action' as const, playerId: 'P1' as const, action: { type: 'attack' as const, attackerObjectId: bombId, targetObjectId: wallId } };
+  const afterBomb = applyPlayerAction(bombReady, 'P1', bombOp.action);
+  const bombFx = buildAttackFx(bombReady, afterBomb, bombOp, 2000);
+  assert.ok(bombFx);
+  assert.equal(bombFx.weapon, 'bomb');
+  assert.equal(bombFx.primary.slot, 0);
+  assert.equal(bombFx.primary.destroyed, true);
+  assert.equal(bombFx.splash.length, 1);
+  assert.equal(bombFx.splash[0].kind, 'object');
+  assert.equal(bombFx.splash[0].slot, 1);
+  assert.equal(bombFx.splash[0].damage, 2);
+  assert.equal(bombFx.splash[0].destroyed, true);
+  assert.equal(bombId, bombReady.players.P1.objects.find((o) => o.slot === 1)!.id);
+  assert.equal(shieldId, bombReady.players.P2.objects.find((o) => o.slot === 1)!.id);
+
+  const bombSvg = renderAttackFx(bombFx, { localRole: 'P2', portrait: true, wobble: 1 });
+  assert.ok(bombSvg.includes('>-1</text>') && bombSvg.includes('>-2</text>'));
+  assert.ok(bombSvg.includes('additive="sum"'));
+
+  // Attacker and defender get the same animated FX through SyncController, with arcs kept in viewBox
+  const bombAttackerSvg = renderAttackFx(bombFx, { localRole: 'P1', portrait: false, wobble: 1 });
+  const bombDefenderSvg = renderAttackFx(bombFx, { localRole: 'P2', portrait: false, wobble: 1 });
+  assert.equal(
+    (bombAttackerSvg.match(/<animate/g) ?? []).length,
+    (bombDefenderSvg.match(/<animate/g) ?? []).length,
+  );
+  assert.ok(bombAttackerSvg.includes('to="320"') && bombDefenderSvg.includes('to="-320"'));
+  const arcY = Number(bombAttackerSvg.match(/Q[\d.]+ (-?[\d.]+)/)?.[1]);
+  assert.ok(arcY >= 28, `Expected bomb arc control Y >= 28, got ${arcY}`);
+
+  let prev1 = bombReady;
+  let prev2 = bombReady;
+  let fx1: ReturnType<typeof buildAttackFx> = null;
+  let fx2: ReturnType<typeof buildAttackFx> = null;
+  const outSync: WireMessage[] = [];
+  const sync1 = new SyncController({
+    initialState: bombReady,
+    localRole: 'P1',
+    localClientId: 'fx-p1',
+    sendMessage: (m) => { outSync.push(m); },
+    onStateChange: (ns, _h, op) => {
+      if (op) fx1 = buildAttackFx(prev1, ns, op);
+      prev1 = ns;
+    },
+  });
+  const sync2 = new SyncController({
+    initialState: bombReady,
+    localRole: 'P2',
+    localClientId: 'fx-p2',
+    sendMessage: () => {},
+    onStateChange: (ns, _h, op) => {
+      if (op) fx2 = buildAttackFx(prev2, ns, op);
+      prev2 = ns;
+    },
+  });
+  await sync1.submitLocalOp(bombOp);
+  for (const m of outSync) await sync2.handleIncomingMessage(m);
+  assert.ok(fx1 && fx2);
+  const view1 = renderMatch({
+    state: sync1.getState(), role: 'P1', locale: 'en', selection: { mode: 'idle' },
+    wobble: 1, portrait: false, committing: false, canRetryReveal: false, offline: false,
+    attackFx: fx1,
+  });
+  const view2 = renderMatch({
+    state: sync2.getState(), role: 'P2', locale: 'en', selection: { mode: 'idle' },
+    wobble: 1, portrait: false, committing: false, canRetryReveal: false, offline: false,
+    attackFx: fx2,
+  });
+  assert.ok(view1.includes('class="fx-layer"') && view2.includes('class="fx-layer"'));
+  assert.equal((view1.match(/<animate/g) ?? []).length, (view2.match(/<animate/g) ?? []).length);
+
+  // Direct hit on unbuilt castle still builds FX cleanly
+  let unbuilt = createInitialGameState('room-fx-unbuilt');
+  unbuilt = await buildCompleteCastle(unbuilt, 'P1');
+  unbuilt = await winRoundAndAct(unbuilt, 'P1', { type: 'place_object', objectType: 'gun', slot: 0, seed: 33 });
+  const uGunId = unbuilt.players.P1.objects[0].id;
+  const uReady = await playRpsRound(unbuilt, 'paper', 'rock');
+  const uOp = { type: 'action' as const, playerId: 'P1' as const, action: { type: 'attack' as const, attackerObjectId: uGunId } };
+  const uAfter = applyPlayerAction(uReady, 'P1', uOp.action);
+  const uFx = buildAttackFx(uReady, uAfter, uOp, 3000);
+  assert.ok(uFx);
+  assert.equal(uFx.primary.kind, 'castle');
+  assert.equal(uFx.primary.destroyed, true);
+  assert.ok(renderAttackFx(uFx, { localRole: 'P2', portrait: false, wobble: 1 }).includes('>-1</text>'));
+});
+
+test('regression: reconnected fresh peer recovers both rematch matchId sync and lower delta seq', async () => {
+  // 1. Mid-game reconnect without rematch: P1 loses state (seq resets to 0) while P2 has higher maxRemoteDeltaSeq
+  const roomId = 'wp-reconnect-01';
+  const out1: WireMessage[] = [];
+  const out2: WireMessage[] = [];
+  const p1 = new SyncController({
+    initialState: createInitialGameState(roomId),
+    localRole: 'P1',
+    localClientId: 'p1-old',
+    sendMessage: (m) => { out1.push(m); },
+  });
+  const p2 = new SyncController({
+    initialState: createInitialGameState(roomId),
+    localRole: 'P2',
+    localClientId: 'p2-live',
+    sendMessage: (m) => { out2.push(m); },
+  });
+  const flush = async () => {
+    while (out1.length || out2.length) {
+      while (out1.length) await p2.handleIncomingMessage(out1.shift()!);
+      while (out2.length) await p1.handleIncomingMessage(out2.shift()!);
+    }
+  };
+
+  // Play through round 1 so P1 has sent multiple deltas (seq >= 2)
+  const n1 = generateNonce(16);
+  const n2 = generateNonce(16);
+  await p1.submitLocalOp({
+    type: 'rps_commit', playerId: 'P1', round: 1,
+    commitHash: await computeCommitHash(roomId, 1, 'P1', 'paper', n1),
+  });
+  await flush();
+  await p2.submitLocalOp({
+    type: 'rps_commit', playerId: 'P2', round: 1,
+    commitHash: await computeCommitHash(roomId, 1, 'P2', 'rock', n2),
+  });
+  await flush();
+  await p1.submitLocalOp({ type: 'rps_reveal', playerId: 'P1', round: 1, move: 'paper', nonce: n1 });
+  await flush();
+  await p2.submitLocalOp({ type: 'rps_reveal', playerId: 'P2', round: 1, move: 'rock', nonce: n2 });
+  await flush();
+  await p1.submitLocalOp({ type: 'action', playerId: 'P1', action: { type: 'build_castle' } });
+  await flush();
+  assert.equal(p2.getState().round, 2);
+
+  // P1 reconnects with a brand-new fresh SyncController (seq = 0, round = 1)
+  const outFresh: WireMessage[] = [];
+  const p1Fresh = new SyncController({
+    initialState: createInitialGameState(roomId),
+    localRole: 'P1',
+    localClientId: 'p1-new',
+    sendMessage: (m) => { outFresh.push(m); },
+  });
+  const flushFresh = async () => {
+    while (outFresh.length || out2.length) {
+      while (outFresh.length) await p2.handleIncomingMessage(outFresh.shift()!);
+      while (out2.length) await p1Fresh.handleIncomingMessage(out2.shift()!);
+    }
+  };
+  await p1Fresh.onPeerConnected();
+  await p2.onPeerConnected();
+  await flushFresh();
+  assert.equal(p1Fresh.getState().round, 2);
+
+  // P1 commits on round 2 with seq=1 (< P2's maxRemoteDeltaSeq=3) while P2 also commits concurrently
+  const r2n1 = generateNonce(16);
+  const r2n2 = generateNonce(16);
+  await p1Fresh.submitLocalOp({
+    type: 'rps_commit', playerId: 'P1', round: 2,
+    commitHash: await computeCommitHash(roomId, 2, 'P1', 'scissors', r2n1),
+  });
+  await p2.submitLocalOp({
+    type: 'rps_commit', playerId: 'P2', round: 2,
+    commitHash: await computeCommitHash(roomId, 2, 'P2', 'paper', r2n2),
+  });
+  await flushFresh();
+  assert.equal(p2.getState().phase, 'rps_reveal');
+  assert.equal(p1Fresh.getState().phase, 'rps_reveal');
+
+  // 2. Rematch reconnect: fresh tab commits on round 1 before matchId sync_state arrives
+  const pair = await finishedPair();
+  await pair.p1.respondToRematch('request');
+  await pair.drain();
+  await pair.p2.respondToRematch('accept');
+  await pair.drain();
+  const matchId = (await pair.p2.createHelloMessage()).matchId;
+  assert.ok(matchId);
+
+  const outRejoin: WireMessage[] = [];
+  const p1Rejoin = new SyncController({
+    initialState: createInitialGameState('room-rematch'),
+    localRole: 'P1',
+    localClientId: 'p1-rejoin',
+    sendMessage: (m) => { outRejoin.push(m); },
+  });
+  // P1 prematurely commits on fresh round 1 before receiving P2's matchId sync_state
+  const earlyCommit = await computeCommitHash('room-rematch', 1, 'P1', 'rock', generateNonce(16));
+  await p1Rejoin.submitLocalOp({ type: 'rps_commit', playerId: 'P1', round: 1, commitHash: earlyCommit });
+  assert.ok(p1Rejoin.getState().commits.P1);
+
+  while (outRejoin.length || pair.out2.length) {
+    while (outRejoin.length) await pair.p2.handleIncomingMessage(outRejoin.shift()!);
+    while (pair.out2.length) await p1Rejoin.handleIncomingMessage(pair.out2.shift()!);
+  }
+  assert.equal((await p1Rejoin.createHelloMessage()).matchId, matchId);
+  assert.equal(p1Rejoin.getState().commits.P1, null);
 });
 
 // ---------------------------------------------------------------------------

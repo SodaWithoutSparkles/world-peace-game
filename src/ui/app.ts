@@ -16,6 +16,7 @@ import {
   stripJoinPath,
 } from '../net/invite.ts';
 import { DEFAULT_MQTT_BROKERS } from '../net/types.ts';
+import { attackFxDurationMs, type AttackFx } from '../svg/attackFx.ts';
 import { githubIcon, icon } from './art.ts';
 import { copyTextWithFallback } from './clipboard.ts';
 import { LobbyController } from './lobbyActions.ts';
@@ -74,11 +75,14 @@ export function mountApp(root: HTMLElement): () => void {
   let errorCode: RuleErrorCode | null = null;
   let inviteCopied = false;
   let copiedResetTimer: ReturnType<typeof setTimeout> | null = null;
+  let attackFx: AttackFx | null = null;
+  let attackFxTimer: ReturnType<typeof setTimeout> | null = null;
   let tickTimer: ReturnType<typeof setInterval> | null = null;
   let session: RoomSession | null = null;
   let disposed = false;
 
   const portrait = window.matchMedia('(max-aspect-ratio: 1/1)');
+  const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)');
   root.innerHTML = '<main class="sheet"></main><dialog aria-labelledby="panel-title"></dialog>';
   const sheet = root.querySelector('main')!;
   const dialog = root.querySelector('dialog')!;
@@ -148,7 +152,29 @@ export function mountApp(root: HTMLElement): () => void {
     }, 500);
   }
 
+  function clearAttackFx(): void {
+    if (attackFxTimer !== null) {
+      clearTimeout(attackFxTimer);
+      attackFxTimer = null;
+    }
+    attackFx = null;
+    sheet.querySelector('.fx-layer')?.remove();
+  }
+
+  function showAttackFx(fx: AttackFx): void {
+    clearAttackFx();
+    attackFx = fx;
+    attackFxTimer = setTimeout(() => {
+      attackFxTimer = null;
+      if (attackFx === fx) {
+        attackFx = null;
+        sheet.querySelector('.fx-layer')?.remove();
+      }
+    }, attackFxDurationMs(fx) + 80);
+  }
+
   async function teardownSession(): Promise<void> {
+    clearAttackFx();
     if (tickTimer !== null) {
       clearInterval(tickTimer);
       tickTimer = null;
@@ -216,7 +242,9 @@ export function mountApp(root: HTMLElement): () => void {
       onResetSelection: () => {
         selection = { mode: 'idle' };
       },
+      onAttackFx: showAttackFx,
       onMatchReset: () => {
+        clearAttackFx();
         if (panel === 'history') closePanel();
       },
       onPeerJoinedRoom: () => {
@@ -381,6 +409,8 @@ export function mountApp(root: HTMLElement): () => void {
         offlineCountdown: remainingSec(session.offlineDeadlineMs, now),
         offlineTimedOut: session.offlineTimedOut,
         rpsCountdown: remainingSec(session.rpsDeadlineMs, now),
+        attackFx,
+        reducedMotion: reducedMotion.matches,
       });
     }
     const alert = errorBannerText && panel !== 'join'
@@ -624,6 +654,7 @@ export function mountApp(root: HTMLElement): () => void {
       clearTimeout(copiedResetTimer);
       copiedResetTimer = null;
     }
+    clearAttackFx();
     root.removeEventListener('click', onRootClick);
     root.removeEventListener('change', onRootChange);
     root.removeEventListener('input', onRootInput);

@@ -2,6 +2,7 @@ import { CASTLE_CHARS, MAX_OBJECTS_PER_PLAYER, type GameState, type ObjectType, 
 import { getHelp } from '../i18n/help.ts';
 import { getMessages, getUiCopy, type Locale } from '../i18n/messages.ts';
 import { P1_COLOR, P2_COLOR, renderBattlefieldSvg, renderLogoSvg, renderObjectSvg } from '../svg/sprites.ts';
+import { renderAttackFx, type AttackFx } from '../svg/attackFx.ts';
 import { hand, icon, lobbyScene } from './art.ts';
 import type { RematchStatus } from '../net/sync.ts';
 
@@ -102,9 +103,11 @@ interface Turn {
   offlineTimedOut?: boolean;
   rpsCountdown?: number | null;
   rematch?: RematchStatus;
+  attackFx?: AttackFx | null;
+  reducedMotion?: boolean;
 }
 
-export function battlefield({ locale, state, role, selection, wobble, portrait, offline }: Turn): string {
+export function battlefield({ locale, state, role, selection, wobble, portrait, offline, attackFx, reducedMotion }: Turn): string {
   const msg = getMessages(locale);
   const player = state.players[role];
   const active = !offline && state.phase === 'action' && state.pendingActionPlayer === role;
@@ -113,6 +116,15 @@ export function battlefield({ locale, state, role, selection, wobble, portrait, 
   return renderBattlefieldSvg(state, {
     wobble, portrait, localRole: role, mode, paper: false,
     selectedAttackerId: selection.mode === 'target' ? selection.attacker : undefined,
+    overlaySvg: attackFx
+      ? renderAttackFx(attackFx, {
+          localRole: role,
+          portrait,
+          wobble,
+          elapsedMs: Date.now() - attackFx.startedAt,
+          reducedMotion,
+        })
+      : undefined,
     labels: {
       you: msg.youBadge, opponent: msg.opponentBadge, castle: getUiCopy(locale).castle,
       slot: msg.slotLabel, objects: msg.objects,

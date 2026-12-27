@@ -35,6 +35,35 @@ export interface RenderBattlefieldOptions {
   selectedSlot?: number | null;
   selectedPlayer?: PlayerId | null;
   showSlotGuides?: boolean;
+  overlaySvg?: string;
+}
+
+export function getCastlePosition(
+  own: boolean,
+  charsBuilt: number,
+  portrait: boolean,
+  showSlotGuides = false,
+): { x: number; y: number } {
+  const compact = clampCharsBuilt(charsBuilt) === 4 || showSlotGuides;
+  const inset = compact ? 124 : 300;
+  const backRow = compact ? 96 : 215;
+  return {
+    x: portrait ? 300 : own ? inset : 1200 - inset,
+    y: portrait ? (own ? 860 - backRow : backRow) : 300,
+  };
+}
+
+export function getSlotPosition(
+  own: boolean,
+  slot: number,
+  portrait: boolean,
+): { x: number; y: number } {
+  const lane = Math.floor(slot / 2);
+  const depth = slot % 2;
+  return {
+    x: portrait ? 100 + lane * 200 : own ? 322 + depth * 180 : 878 - depth * 180,
+    y: portrait ? (own ? 614 - depth * 122 : 246 + depth * 122) : 102 + lane * 198,
+  };
 }
 
 function drawGraphDefs(id = 'graph'): string {
@@ -92,10 +121,7 @@ function drawBase(
 
   // Keep the base centered until the player unlocks space for weapons.
   const compact = built === 4 || options.showSlotGuides;
-  const inset = compact ? 124 : 300;
-  const x = portrait ? 300 : own ? inset : 1200 - inset;
-  const backRow = compact ? 96 : 215;
-  const y = portrait ? (own ? 860 - backRow : backRow) : 300;
+  const { x, y } = getCastlePosition(own, built, Boolean(portrait), options.showSlotGuides);
   const next = building && built !== 4 ? ` · ${CASTLE_CHARS[built]}` : '';
   let out = openGroup(x, y);
   out += boardItem('castle', playerId, `${name} · ${label} · ${castle.hp}/4${next}`, active);
@@ -177,10 +203,7 @@ function renderPlayerSide(
   for (let slot = 0; slot < 6; slot++) {
     const obj = player.objects.find(o => o.slot === slot);
     if (!obj && !placing) continue;
-    const lane = Math.floor(slot / 2);
-    const depth = slot % 2;
-    const x = portrait ? 100 + lane * 200 : own ? 322 + depth * 180 : 878 - depth * 180;
-    const y = portrait ? (own ? 614 - depth * 122 : 246 + depth * 122) : 102 + lane * 198;
+    const { x, y } = getSlotPosition(own, slot, portrait);
     out += openGroup(x, y);
     if (obj) {
       const active = own
@@ -226,5 +249,6 @@ export function renderBattlefieldSvg(
   out += `<path d="${line}" stroke="#9e9387" stroke-width="2" stroke-dasharray="10 10" opacity=".7"/>`;
   out += renderPlayerSide(state, 'P1', options);
   out += renderPlayerSide(state, 'P2', options);
+  if (options.overlaySvg) out += options.overlaySvg;
   return out + CLOSE_GROUP + '</svg>';
 }

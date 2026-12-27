@@ -1,6 +1,7 @@
 import { createInitialGameState } from '../game/engine.ts';
 import { GameRuleError, type PlayerId } from '../game/types.ts';
 import type { RuleErrorCode } from '../i18n/messages.ts';
+import { buildAttackFx, type AttackFx } from '../svg/attackFx.ts';
 import { buildInviteUrl, generateInviteQrSvg } from '../net/invite.ts';
 import type { PublicLobbyPublisher } from '../net/lobbyClient.ts';
 import { NetworkManager } from '../net/manager.ts';
@@ -72,6 +73,7 @@ export interface CreateRoomSessionOptions {
   onRender: () => void;
   onAutoReveal: (candidate: RoomSession) => void;
   onResetSelection: () => void;
+  onAttackFx: (fx: AttackFx) => void;
   onMatchReset: () => void;
   onPeerJoinedRoom: () => void;
   onError: (code: RuleErrorCode) => void;
@@ -109,6 +111,7 @@ export async function createRoomSession(opts: CreateRoomSessionOptions): Promise
 
   const netOpts = resolveConfiguredNetworkSettings(opts.webrtcTimeoutDraft, opts.mqttBrokersDraft);
   const initialState = createInitialGameState(roomId);
+  let prevState = initialState;
 
   // Late-bound reference filled synchronously below before any callback fires.
   let activeSession!: RoomSession;
@@ -132,8 +135,20 @@ export async function createRoomSession(opts: CreateRoomSessionOptions): Promise
     onRematchChange: () => {
       if (opts.isActive(activeSession)) opts.onRender();
     },
-    onStateChange: (nextState, nextHash) => {
+    onStateChange: (nextState, nextHash, op) => {
       if (!opts.isActive(activeSession)) return;
+      const fx = op ? buildAttackFx(prevState, nextState, op) : null;
+      prevState = nextState;
+      if (fx) opts.onAttackFx(fx);
+      const localRoleNow = sync.getLocalRole();
+      if (
+        activeSession.pendingRps &&
+        (activeSession.pendingRps.round !== nextState.round ||
+          (nextState.phase === 'rps_commit' && nextState.commits[localRoleNow] === null))
+      ) {
+        activeSession.pendingRps = null;
+        savePendingRps(roomId, localRoleNow, null);
+      }
       if (
         nextState.round === 1 &&
         nextState.phase === 'rps_commit' &&
@@ -141,7 +156,7 @@ export async function createRoomSession(opts: CreateRoomSessionOptions): Promise
         !nextState.commits.P2
       ) {
         activeSession.pendingRps = null;
-        savePendingRps(roomId, sync.getLocalRole(), null);
+        savePendingRps(roomId, localRoleNow, null);
         opts.onMatchReset();
         opts.onClearError();
       }
