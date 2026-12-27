@@ -1,23 +1,22 @@
-import { verifyCommitHash } from '../game/crypto.ts';
 import {
   applyGameOp,
   createInitialGameState,
-  validateGameState,
 } from '../game/engine.ts';
 import { computeStateHash } from '../game/hash.ts';
 import {
-  CommitTamperError,
   GameRuleError,
   type GameOp,
   type GameState,
   type PlayerId,
 } from '../game/types.ts';
 import {
+  canApplyCommutativeDelta,
   canAttemptCommutativeRpsMerge,
   compareProgress,
   generateClientId,
   isWireMessageShape,
   tryCommutativeRpsMerge,
+  verifySyncStatePayload,
   type RematchMessage,
   type RematchStatus,
 } from './syncHelpers.ts';
@@ -29,6 +28,7 @@ export interface SyncControllerOptions {
   initialState: GameState;
   localRole: PlayerId;
   localClientId?: string;
+  strictPeerLock?: boolean;
   sendMessage: (message: WireMessage) => Promise<void> | void;
   onStateChange?: (state: GameState, stateHash: string) => void;
   onRoleChange?: (role: PlayerId) => void;
@@ -41,6 +41,9 @@ export class SyncController {
   private localHash = '';
   private localRole: PlayerId;
   private readonly localClientId: string;
+  private strictPeerLock: boolean;
+  private peerClientId: string | null = null;
+  private maxRemoteDeltaSeq = 0;
   private seq = 0;
   private matchId?: string;
   private rematchStatus: RematchStatus = 'idle';
@@ -57,11 +60,20 @@ export class SyncController {
     this.localState = options.initialState;
     this.localRole = options.localRole;
     this.localClientId = options.localClientId ?? generateClientId();
+    this.strictPeerLock = options.strictPeerLock ?? false;
     this.sendMessageFn = options.sendMessage;
     this.onStateChangeFn = options.onStateChange;
     this.onRoleChangeFn = options.onRoleChange;
     this.onRematchChange = options.onRematchChange;
     this.onErrorFn = options.onError;
+  }
+
+  enableStrictPeerLock(): void {
+    this.strictPeerLock = true;
+  }
+
+  getPeerClientId(): string | null {
+    return this.peerClientId;
   }
 
   getState(): GameState {
@@ -222,6 +234,9 @@ export class SyncController {
       return;
     }
     if (raw.clientId === this.localClientId) {
+      return;
+    }
+    if (this.strictPeerLock && this.peerClientId !== null && raw.clientId !== this.peerClientId) {
       return;
     }
 
@@ -399,6 +414,9 @@ export class SyncController {
     outgoing: WireMessage[],
   ): Promise<void> {
     if (msg.sender === this.localRole) {
+      if (this.strictPeerLock && this.distinctRoleHandshakeCompleted) {
+        return;
+      }
       const oldRole = this.localRole;
       const resolvedRole: PlayerId = this.localClientId < msg.clientId ? 'P1' : 'P2';
       if (resolvedRole !== oldRole) {
@@ -418,6 +436,9 @@ export class SyncController {
       }
     } else {
       this.distinctRoleHandshakeCompleted = true;
+    }
+    if (this.strictPeerLock && this.peerClientId === null) {
+      this.peerClientId = msg.clientId;
     }
     if (msg.stateHash !== localHash) {
       if (msg.round < this.localState.round) {
@@ -452,6 +473,10 @@ export class SyncController {
       return;
     }
 
+    if (!Number.isSafeInteger(msg.seq) || msg.seq < 1 || msg.seq <= this.maxRemoteDeltaSeq) {
+      return;
+    }
+
     if (msg.prevHash === localHash) {
       try {
         const nextState = await applyGameOp(this.localState, msg.op);
@@ -462,7 +487,11 @@ export class SyncController {
         }
         this.localState = nextState;
         this.localHash = nextHash;
+        this.maxRemoteDeltaSeq = msg.seq;
         this.distinctRoleHandshakeCompleted = true;
+        if (this.strictPeerLock && this.peerClientId === null) {
+          this.peerClientId = msg.clientId;
+        }
         this.onStateChangeFn?.(nextState, nextHash);
       } catch (err) {
         this.onErrorFn?.(err instanceof Error ? err : new Error(String(err)));
@@ -471,34 +500,17 @@ export class SyncController {
       return;
     }
 
-    const canApplyCommutativeCommit =
-      msg.op.type === 'rps_commit' &&
-      this.localState.status === 'playing' &&
-      this.localState.phase === 'rps_commit' &&
-      this.localState.round === msg.op.round &&
-      this.localState.commits[msg.sender] === null;
-
-    const canApplyCommutativeReveal =
-      msg.op.type === 'rps_reveal' &&
-      this.localState.status === 'playing' &&
-      this.localState.phase === 'rps_reveal' &&
-      this.localState.round === msg.op.round &&
-      this.localState.reveals[msg.sender] === null;
-
-    const canApplyCommutativeForfeit =
-      msg.op.type === 'rps_forfeit' &&
-      this.localState.status === 'playing' &&
-      this.localState.phase === 'rps_commit' &&
-      this.localState.round === msg.op.round &&
-      this.localState.commits[msg.sender] === null;
-
-    if (canApplyCommutativeCommit || canApplyCommutativeReveal || canApplyCommutativeForfeit) {
+    if (canApplyCommutativeDelta(this.localState, msg)) {
       try {
         const nextState = await applyGameOp(this.localState, msg.op);
         const nextHash = await computeStateHash(nextState);
         this.localState = nextState;
         this.localHash = nextHash;
+        this.maxRemoteDeltaSeq = msg.seq;
         this.distinctRoleHandshakeCompleted = true;
+        if (this.strictPeerLock && this.peerClientId === null) {
+          this.peerClientId = msg.clientId;
+        }
         this.onStateChangeFn?.(nextState, nextHash);
         outgoing.push(this.buildHeartbeat(nextHash));
       } catch (err) {
@@ -517,50 +529,12 @@ export class SyncController {
     changingMatch: boolean,
     outgoing: WireMessage[],
   ): Promise<void> {
-    if (!validateGameState(msg.state)) {
-      this.onErrorFn?.(new Error('Rejected invalid sync_state payload'));
+    const verified = await verifySyncStatePayload(this.localState.roomId, msg);
+    if (verified.kind === 'invalid') {
+      this.onErrorFn?.(verified.error);
       return;
     }
-    if (msg.state.roomId !== this.localState.roomId) {
-      this.onErrorFn?.(
-        new Error(
-          `Rejected sync_state for mismatched roomId (${msg.state.roomId} !== ${this.localState.roomId})`,
-        ),
-      );
-      return;
-    }
-    const verifiedHash = await computeStateHash(msg.state);
-    if (verifiedHash !== msg.stateHash) {
-      this.onErrorFn?.(new Error('Rejected sync_state with mismatched stateHash'));
-      return;
-    }
-
-    const players: readonly PlayerId[] = ['P1', 'P2'];
-    for (let i = 0; i < players.length; i += 1) {
-      const p = players[i];
-      const reveal = msg.state.reveals[p];
-      if (reveal !== null) {
-        const commitHash = msg.state.commits[p];
-        if (
-          commitHash === null ||
-          !(await verifyCommitHash(
-            msg.state.roomId,
-            msg.state.round,
-            p,
-            reveal.move,
-            reveal.nonce,
-            commitHash,
-          ))
-        ) {
-          this.onErrorFn?.(
-            new CommitTamperError(
-              `Rejected sync_state with tampered RPS reveal for ${p}`,
-            ),
-          );
-          return;
-        }
-      }
-    }
+    const verifiedHash = verified.stateHash;
 
     if (changingMatch && msg.matchId) {
       if (this.localState.status === 'finished' && this.requestId !== msg.matchId) return;
@@ -602,6 +576,9 @@ export class SyncController {
     if (remoteWins) {
       this.localState = msg.state;
       this.localHash = verifiedHash;
+      if (this.strictPeerLock && this.peerClientId === null) {
+        this.peerClientId = msg.clientId;
+      }
       this.onStateChangeFn?.(msg.state, verifiedHash);
     } else {
       outgoing.push(this.buildSyncState(localHash));

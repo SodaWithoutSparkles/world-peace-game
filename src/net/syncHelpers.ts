@@ -1,5 +1,6 @@
-import { submitRpsCommit, submitRpsReveal } from '../game/engine.ts';
-import { canonicalizeJson } from '../game/hash.ts';
+import { verifyCommitHash } from '../game/crypto.ts';
+import { submitRpsCommit, submitRpsReveal, validateGameState } from '../game/engine.ts';
+import { canonicalizeJson, computeStateHash } from '../game/hash.ts';
 import {
   CommitTamperError,
   type GamePhase,
@@ -40,7 +41,7 @@ export function isWireMessageShape(raw: unknown): raw is WireMessage {
     return false;
   }
   const record = raw as Record<string, unknown>;
-  if (typeof record.clientId !== 'string' || record.clientId.length === 0) {
+  if (typeof record.clientId !== 'string' || record.clientId.length === 0 || record.clientId.length > 128) {
     return false;
   }
   if (!isPlayerId(record.sender)) {
@@ -162,4 +163,55 @@ export async function tryCommutativeRpsMerge(
     }
     return { kind: 'skip' };
   }
+}
+
+export function canApplyCommutativeDelta(
+  local: GameState,
+  msg: Extract<WireMessage, { type: 'delta' }>,
+): boolean {
+  if (local.status !== 'playing' || msg.op.type === 'action' || local.round !== msg.op.round) {
+    return false;
+  }
+  if (msg.op.type === 'rps_commit') {
+    return local.phase === 'rps_commit' && local.commits[msg.sender] === null;
+  }
+  if (msg.op.type === 'rps_reveal') {
+    return local.phase === 'rps_reveal' && local.reveals[msg.sender] === null;
+  }
+  return local.phase === 'rps_commit' && local.commits[msg.sender] === null;
+}
+
+export async function verifySyncStatePayload(
+  localRoomId: string,
+  msg: Extract<WireMessage, { type: 'sync_state' }>,
+): Promise<{ kind: 'ok'; stateHash: string } | { kind: 'invalid'; error: Error }> {
+  if (!validateGameState(msg.state)) {
+    return { kind: 'invalid', error: new Error('Rejected invalid sync_state payload') };
+  }
+  if (msg.state.roomId !== localRoomId) {
+    return {
+      kind: 'invalid',
+      error: new Error(`Rejected sync_state for mismatched roomId (${msg.state.roomId} !== ${localRoomId})`),
+    };
+  }
+  const verifiedHash = await computeStateHash(msg.state);
+  if (verifiedHash !== msg.stateHash) {
+    return { kind: 'invalid', error: new Error('Rejected sync_state with mismatched stateHash') };
+  }
+  const players: readonly PlayerId[] = ['P1', 'P2'];
+  for (const p of players) {
+    const reveal = msg.state.reveals[p];
+    if (reveal === null) continue;
+    const commitHash = msg.state.commits[p];
+    if (
+      commitHash === null ||
+      !(await verifyCommitHash(msg.state.roomId, msg.state.round, p, reveal.move, reveal.nonce, commitHash))
+    ) {
+      return {
+        kind: 'invalid',
+        error: new CommitTamperError(`Rejected sync_state with tampered RPS reveal for ${p}`),
+      };
+    }
+  }
+  return { kind: 'ok', stateHash: verifiedHash };
 }

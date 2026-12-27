@@ -124,7 +124,44 @@ h1 svg { width: 100%; height: auto; }
 .scene { width: min(100%, 660px); margin: clamp(12px, 4dvh, 42px) auto; }
 .home-actions { margin: 12px 0 20px; width: min(100%, 408px); gap: 20px; }
 .home-actions button { flex: 1; font-size: 18px; min-height: 56px; }
+.home-secondary { gap: 8px; flex-wrap: wrap; }
 .home .quiet { color: var(--soft); }
+.public-board { gap: 16px; }
+.public-hint, .public-status { font-size: 14px; color: var(--soft); text-align: center; }
+.public-status.danger { color: var(--red); }
+.public-room-list { list-style: none; padding: 0; margin: 0; display: grid; gap: 10px; }
+.public-room-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 12px;
+  border: 1px dashed #8b99a6;
+  border-radius: 7px 5px 8px 6px;
+  background: #fffef6cc;
+}
+.public-room-meta { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; min-width: 0; }
+.room-code {
+  font: 700 17px/1.2 Consolas, "Courier New", monospace;
+  letter-spacing: .06em;
+  color: var(--blue);
+}
+.room-locale {
+  font-size: 12px;
+  font-weight: 700;
+  padding: 2px 6px;
+  border: 1px solid var(--rule);
+  border-radius: 4px;
+  color: var(--ink);
+  background: #f4f1e6;
+}
+.room-age { font-size: 13px; color: var(--soft); font-variant-numeric: tabular-nums; }
+.public-room-item button { min-height: 40px; padding-inline: 14px; flex-shrink: 0; }
+.public-board-actions { flex-wrap: wrap; gap: 10px; }
+.publish-controls { display: flex; flex-direction: column; align-items: center; gap: 8px; }
+.publish-status { font-size: 14px; color: var(--blue); font-weight: 600; }
+.publish-status.danger { color: var(--red); }
+.publish-status code { font: 700 15px/1.2 Consolas, "Courier New", monospace; letter-spacing: .05em; }
 .home-footer {
   position: absolute;
   inset: auto 18px 12px;

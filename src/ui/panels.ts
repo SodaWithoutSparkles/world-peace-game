@@ -8,13 +8,15 @@ import {
   getUiCopy,
   type Locale,
 } from '../i18n/messages.ts';
+import type { LobbyBrowserStatus } from '../net/lobbyClient.ts';
+import type { LobbyEntry } from '../net/publicLobby.ts';
 import type { RematchStatus } from '../net/sync.ts';
 import type { TransportStatus } from '../net/types.ts';
 import { renderObjectSvg } from '../svg/sprites.ts';
 import { icon } from './art.ts';
 import { button, escapeHtml, shapes, type Selection } from './views.ts';
 
-export type Panel = 'menu' | 'history' | 'help' | 'rules' | 'debug' | 'leave' | 'invite' | 'join';
+export type Panel = 'menu' | 'history' | 'help' | 'rules' | 'debug' | 'leave' | 'invite' | 'join' | 'public';
 
 const PANEL_TITLES: Record<Panel, (locale: Locale) => string> = {
   menu: (loc) => getUiCopy(loc).menu,
@@ -25,6 +27,7 @@ const PANEL_TITLES: Record<Panel, (locale: Locale) => string> = {
   invite: (loc) => getUiCopy(loc).inviteFriend,
   leave: (loc) => getUiCopy(loc).leaveRoom,
   join: (loc) => getMessages(loc).joinRoom,
+  public: (loc) => getUiCopy(loc).publicRooms,
 };
 
 export function getPanelTitle(locale: Locale, panel: Panel): string {
@@ -56,7 +59,49 @@ export interface PanelRenderContext {
   selection: Selection;
   lastError: string;
   inviteCopied: boolean;
+  publicStatus: LobbyBrowserStatus;
+  publicEntries: readonly LobbyEntry[];
   session: PanelSessionInfo | null;
+}
+
+const LOCALE_BADGE: Record<Locale, string> = {
+  'zh-hant': '繁',
+  'zh-hans': '简',
+  en: 'EN',
+};
+
+export function renderPublicBoard(ctx: PanelRenderContext, now = Date.now()): string {
+  const ui = getUiCopy(ctx.locale);
+  const statusLine = ctx.publicStatus === 'connecting'
+    ? `<p class="public-status" role="status">${escapeHtml(ui.connecting)}</p>`
+    : ctx.publicStatus === 'error'
+      ? `<p class="public-status danger" role="alert">${escapeHtml(ui.publicRoomsError)}</p>`
+      : ctx.publicEntries.length === 0
+        ? `<p class="public-status" role="status">${escapeHtml(ui.publicRoomsEmpty)}</p>`
+        : '';
+
+  const rows = ctx.publicEntries.map((entry) => {
+    const sec = Math.max(0, Math.floor((now - entry.createdAt) / 1000));
+    const age = ui.secondsAgo.replace('{sec}', String(sec));
+    const badge = LOCALE_BADGE[entry.locale] ?? 'EN';
+    return `<li class="public-room-item">
+      <div class="public-room-meta">
+        <code class="room-code" data-testid="public-room-code">${escapeHtml(entry.code)}</code>
+        <span class="room-locale">${badge}</span>
+        <span class="room-age">${escapeHtml(age)}</span>
+      </div>
+      <button type="button" class="primary" data-action="join-public-room" data-room-id="${escapeHtml(entry.roomId)}" data-testid="join-public-btn">${escapeHtml(ui.joinShort)}</button>
+    </li>`;
+  }).join('');
+
+  return `<div class="stack public-board">
+    <p class="public-hint">${escapeHtml(ui.publicRoomsHint)}</p>
+    ${rows ? `<ul class="public-room-list" data-testid="public-room-list">${rows}</ul>` : statusLine}
+    <div class="row public-board-actions">
+      ${button('create-public-room', ui.createPublicRoom, 'plus', ctx.publicEntries.length === 0 ? 'primary' : '')}
+      ${button('refresh-public-rooms', ui.refresh, 'history', 'quiet')}
+    </div>
+  </div>`;
 }
 
 export function renderInvitation(ctx: PanelRenderContext): string {
@@ -152,6 +197,7 @@ export function renderPanelContent(current: Panel, ctx: PanelRenderContext): str
           ${button('create-room', ui.orCreate, undefined, 'quiet room-switch')}
         </form>`;
     case 'invite': return renderInvitation(ctx);
+    case 'public': return renderPublicBoard(ctx);
     case 'leave':
       return `<p>${ui.leaveConfirm}</p><div class="row">${button('close', ui.cancel)}${button('home', ui.leaveRoom, 'leave', 'danger')}</div>`;
     case 'history': {

@@ -36,7 +36,7 @@ export function renderHome(locale: Locale, loading: boolean): string {
     ${lobbyScene()}
     <div class="row home-actions">${loading ? ui.connecting :
       button('create-room', msg.createRoom, 'plus', 'primary') + button('join', msg.joinRoom, 'join')}</div>
-    ${loading ? '' : button('help', ui.help, 'help', 'quiet')}
+    ${loading ? '' : `<div class="row home-secondary">${button('public', ui.publicRooms, 'link', 'quiet')}${button('help', ui.help, 'help', 'quiet')}</div>`}
   </section>
   <footer class="home-footer">
     ${appVersion ? `<span class="version">${escapeHtml(appVersion)}</span>` : '<span></span>'}

@@ -127,11 +127,21 @@ export async function createMqttTransport(
   const peerJoinHandlers = new Set<(peerId: string) => void>();
   const peerLeaveHandlers = new Set<(peerId: string) => void>();
   const errorHandlers = new Set<(error: Error) => void>();
+  const textEncoder = new TextEncoder();
   const seenPeers = new Map<string, string | undefined>();
+  const seenEnvelopes = new Set<string>();
+  const MAX_ENVELOPE_BYTES = 65_536;
+  const MAX_SEEN_ENVELOPES = 500;
   let disconnected = false;
 
   activeClient.on('message', (incomingTopic, payload) => {
     if (disconnected || incomingTopic !== topic) {
+      return;
+    }
+    const byteLength = typeof payload === 'string'
+      ? textEncoder.encode(payload).byteLength
+      : payload.byteLength;
+    if (byteLength === 0 || byteLength > MAX_ENVELOPE_BYTES) {
       return;
     }
     const text = typeof payload === 'string' ? payload : payload.toString('utf8');
@@ -140,6 +150,20 @@ export async function createMqttTransport(
       parsed = JSON.parse(text);
     } catch {
       return;
+    }
+    if (typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)) {
+      const env = parsed as Record<string, unknown>;
+      if (typeof env.iv === 'string' && typeof env.ct === 'string') {
+        const key = `${env.iv}:${env.ct}`;
+        if (seenEnvelopes.has(key)) {
+          return;
+        }
+        seenEnvelopes.add(key);
+        if (seenEnvelopes.size > MAX_SEEN_ENVELOPES) {
+          const oldest = seenEnvelopes.values().next().value;
+          if (oldest !== undefined) seenEnvelopes.delete(oldest);
+        }
+      }
     }
     type Payload = (WireMessage | { type: 'leave'; clientId: string }) & { connectionId?: string };
     void decryptRoomMessage<Payload>(options.roomId, options.roomSecret, parsed)
@@ -241,6 +265,7 @@ export async function createMqttTransport(
       peerLeaveHandlers.clear();
       errorHandlers.clear();
       seenPeers.clear();
+      seenEnvelopes.clear();
       if (leavePayload && activeClient.connected) {
         activeClient.publish(topic, leavePayload, { qos: 0 });
       }

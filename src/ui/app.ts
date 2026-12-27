@@ -1,12 +1,4 @@
-import {
-  generateNonce,
-  computeCommitHash,
-} from '../game/crypto.ts';
-import type {
-  PlayerAction,
-  PlayerId,
-  RpsMove,
-} from '../game/types.ts';
+import type { PlayerAction, PlayerId } from '../game/types.ts';
 import { getHelp } from '../i18n/help.ts';
 import {
   getMessages,
@@ -23,23 +15,23 @@ import {
   parseInviteParams,
 } from '../net/invite.ts';
 import { githubIcon, icon } from './art.ts';
+import { copyTextWithFallback } from './clipboard.ts';
+import { LobbyController } from './lobbyActions.ts';
 import {
   buildDiagnostics,
   getPanelTitle,
-  renderInvitation,
   renderPanelContent,
+  renderPublicBoard,
   type Panel,
   type PanelRenderContext,
 } from './panels.ts';
+import { handleRpsForfeit, handleRpsPick, maybeAutoReveal, type RpsActionDeps } from './rpsActions.ts';
 import { createRoomSession, type RoomSession } from './session.ts';
 import {
   classifyErrorCode,
-  loadPendingRps,
   loadStoredRole,
   parseNetworkOverridesFromQuery,
-  savePendingRps,
   saveStoredStarted,
-  type PendingRpsSecret,
 } from './storage.ts';
 import {
   DISCONNECT_TIMEOUT_MS,
@@ -50,7 +42,16 @@ import {
   syncSessionTimers,
   updateCountdownElements,
 } from './timers.ts';
-import { button, countdownTag, escapeHtml, renderConnecting, renderHome, renderMatch, shapes, type Selection } from './views.ts';
+import {
+  button,
+  escapeHtml,
+  renderConnecting,
+  renderHome,
+  renderMatch,
+  shapes,
+  type Selection,
+} from './views.ts';
+import { renderWaitingHost } from './waitingView.ts';
 
 export function mountApp(root: HTMLElement): () => void {
   const initialQuery = parseNetworkOverridesFromQuery();
@@ -79,6 +80,27 @@ export function mountApp(root: HTMLElement): () => void {
   const sheet = root.querySelector('main')!;
   const dialog = root.querySelector('dialog')!;
 
+  const lobby = new LobbyController({
+    getSession: () => session,
+    getLocale: () => locale,
+    getNetworkDrafts: () => ({ webrtcTimeoutDraft, mqttBrokersDraft, mqttConnectTimeoutMs }),
+    isDisposed: () => disposed,
+    isPublicPanelOpen: () => panel === 'public',
+    onRender: render,
+    onPublicBoardChange: () => {
+      if (panel !== 'public' || !dialog.open) return;
+      const body = dialog.querySelector('.panel-body');
+      if (body) body.innerHTML = renderPublicBoard(panelCtx());
+    },
+  });
+
+  const rpsDeps: RpsActionDeps = {
+    isActive: (candidate) => !disposed && session === candidate,
+    onRender: render,
+    onError: setError,
+    onClearError: clearError,
+  };
+
   function panelCtx(): PanelRenderContext {
     return {
       locale,
@@ -89,6 +111,8 @@ export function mountApp(root: HTMLElement): () => void {
       selection,
       lastError,
       inviteCopied,
+      publicStatus: lobby.status,
+      publicEntries: lobby.entries,
       session,
     };
   }
@@ -103,55 +127,6 @@ export function mountApp(root: HTMLElement): () => void {
     errorCode = null;
   }
 
-  async function maybeAutoReveal(currentSession: RoomSession): Promise<void> {
-    if (disposed || session !== currentSession) return;
-    const state = currentSession.sync.getState();
-    const role = currentSession.sync.getLocalRole();
-
-    if (state.status !== 'playing' || state.phase !== 'rps_reveal') {
-      if (
-        currentSession.pendingRps &&
-        (currentSession.pendingRps.round < state.round ||
-          (state.phase === 'action' && currentSession.pendingRps.round === state.round))
-      ) {
-        currentSession.pendingRps = null;
-        savePendingRps(currentSession.roomId, role, null);
-      }
-      return;
-    }
-
-    if (state.reveals[role] !== null || currentSession.revealInFlight) {
-      return;
-    }
-
-    let pending = currentSession.pendingRps;
-    if (!pending || pending.round !== state.round) {
-      pending = loadPendingRps(currentSession.roomId, role, state.round);
-      currentSession.pendingRps = pending;
-    }
-    if (!pending) {
-      return;
-    }
-
-    currentSession.revealInFlight = true;
-    try {
-      await currentSession.sync.submitLocalOp({
-        type: 'rps_reveal',
-        playerId: role,
-        round: state.round,
-        move: pending.move,
-        nonce: pending.nonce,
-      });
-      currentSession.pendingRps = null;
-      savePendingRps(currentSession.roomId, role, null);
-    } catch (err) {
-      if (session === currentSession) setError(classifyErrorCode(err));
-    } finally {
-      currentSession.revealInFlight = false;
-      render();
-    }
-  }
-
   function ensureTickTimer(): void {
     if (tickTimer !== null) return;
     tickTimer = setInterval(() => {
@@ -164,43 +139,10 @@ export function mountApp(root: HTMLElement): () => void {
       }
       const now = Date.now();
       const { changed, forfeitRound } = syncSessionTimers(session, getHelp(locale).rules.length, now);
-      if (forfeitRound !== null) void handleRpsForfeit(session, forfeitRound);
+      if (forfeitRound !== null) void handleRpsForfeit(session, forfeitRound, rpsDeps);
       if (changed) render();
       else updateCountdownElements(sheet, session, now);
     }, 500);
-  }
-
-  async function handleRpsForfeit(currentSession: RoomSession, round: number): Promise<void> {
-    const state = currentSession.sync.getState();
-    const role = currentSession.sync.getLocalRole();
-    const other: PlayerId = role === 'P1' ? 'P2' : 'P1';
-    if (
-      disposed ||
-      session !== currentSession ||
-      isSessionOffline(currentSession) ||
-      currentSession.commitInFlight ||
-      currentSession.rpsForfeitInFlight ||
-      state.status !== 'playing' ||
-      state.phase !== 'rps_commit' ||
-      state.round !== round ||
-      state.commits[role] !== null ||
-      state.commits[other] === null
-    ) {
-      return;
-    }
-    currentSession.rpsForfeitInFlight = true;
-    try {
-      await currentSession.sync.submitLocalOp({
-        type: 'rps_forfeit',
-        playerId: role,
-        round,
-      });
-    } catch (err) {
-      if (session === currentSession) setError(classifyErrorCode(err));
-    } finally {
-      currentSession.rpsForfeitInFlight = false;
-      if (!disposed && session === currentSession) render();
-    }
   }
 
   async function teardownSession(): Promise<void> {
@@ -211,10 +153,18 @@ export function mountApp(root: HTMLElement): () => void {
     if (!session) return;
     const prev = session;
     session = null;
+    lobby.unpublishBackground(prev);
     await prev.network.disconnect();
   }
 
-  async function enterRoom(roomId: string, roomSecret: string, forcedRole?: PlayerId, freshHost = false): Promise<void> {
+  async function enterRoom(
+    roomId: string,
+    roomSecret: string,
+    forcedRole?: PlayerId,
+    freshHost = false,
+    isPublic = false,
+    autoPublish = false,
+  ): Promise<void> {
     if (loading) return;
     loading = true;
     clearError();
@@ -223,7 +173,10 @@ export function mountApp(root: HTMLElement): () => void {
     selection = { mode: 'idle' };
     closePanel();
     try {
-      await startRoom(roomId, roomSecret, forcedRole, freshHost);
+      await startRoom(roomId, roomSecret, forcedRole, freshHost, isPublic);
+      if (autoPublish && session && session.roomId === roomId) {
+        void lobby.publishCurrentRoom();
+      }
     } catch (error) {
       setError(classifyErrorCode(error));
     } finally {
@@ -232,7 +185,13 @@ export function mountApp(root: HTMLElement): () => void {
     }
   }
 
-  async function startRoom(roomId: string, roomSecret: string, forcedRole?: PlayerId, freshHost = false): Promise<void> {
+  async function startRoom(
+    roomId: string,
+    roomSecret: string,
+    forcedRole?: PlayerId,
+    freshHost = false,
+    isPublic = false,
+  ): Promise<void> {
     clearError();
     const previous = teardownSession();
     render();
@@ -243,13 +202,14 @@ export function mountApp(root: HTMLElement): () => void {
       roomSecret,
       forcedRole,
       freshHost,
+      isPublic,
       webrtcTimeoutDraft,
       mqttBrokersDraft,
       mqttConnectTimeoutMs,
       tipCount: getHelp(locale).rules.length,
       isActive: (candidate) => !disposed && session === candidate,
       onRender: render,
-      onAutoReveal: (candidate) => void maybeAutoReveal(candidate),
+      onAutoReveal: (candidate) => void maybeAutoReveal(candidate, rpsDeps),
       onResetSelection: () => {
         selection = { mode: 'idle' };
       },
@@ -274,10 +234,8 @@ export function mountApp(root: HTMLElement): () => void {
     void activeSession.network.connect();
   }
 
-  async function handleCreateRoom(): Promise<void> {
-    const roomId = generateRoomId();
-    const roomSecret = generateRoomSecret();
-    await enterRoom(roomId, roomSecret, 'P1', true);
+  async function handleCreateRoom(autoPublish = false): Promise<void> {
+    await enterRoom(generateRoomId(), generateRoomSecret(), 'P1', true, autoPublish, autoPublish);
   }
 
   async function handleRematch(decision: 'request' | 'accept' | 'decline'): Promise<void> {
@@ -303,87 +261,17 @@ export function mountApp(root: HTMLElement): () => void {
 
   async function handleCopyInvite(): Promise<void> {
     if (!session) return;
-    const url = session.inviteUrl;
-    let copied = false;
-    try {
-      if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
-        await navigator.clipboard.writeText(url);
-        copied = true;
-      }
-    } catch {
-      copied = false;
-    }
-    if (!copied) {
-      const inputEl = root.querySelector<HTMLInputElement>('[data-testid="invite-url-input"]');
-      if (inputEl) {
-        inputEl.focus();
-        inputEl.select();
-        if (typeof document.execCommand === 'function') {
-          copied = document.execCommand('copy');
-        }
-      }
-    }
+    const inputEl = root.querySelector<HTMLInputElement>('[data-testid="invite-url-input"]');
+    const copied = await copyTextWithFallback(session.inviteUrl, inputEl);
     inviteCopied = copied;
     updateCopyLabel();
     if (copied) {
-      if (copiedResetTimer !== null) {
-        clearTimeout(copiedResetTimer);
-      }
+      if (copiedResetTimer !== null) clearTimeout(copiedResetTimer);
       copiedResetTimer = setTimeout(() => {
         inviteCopied = false;
         copiedResetTimer = null;
         if (!disposed) updateCopyLabel();
       }, 2000);
-    }
-  }
-
-  async function handleRpsPick(move: RpsMove): Promise<void> {
-    if (!session) return;
-    const currentSession = session;
-    const state = currentSession.sync.getState();
-    const role = currentSession.sync.getLocalRole();
-    if (
-      currentSession.commitInFlight ||
-      state.status !== 'playing' ||
-      state.phase !== 'rps_commit' ||
-      state.commits[role] !== null
-    ) {
-      return;
-    }
-    currentSession.commitInFlight = true;
-    clearError();
-    const nonce = generateNonce(16);
-    const pending: PendingRpsSecret = {
-      round: state.round,
-      move,
-      nonce,
-    };
-    currentSession.pendingRps = pending;
-    savePendingRps(currentSession.roomId, role, pending);
-    render();
-
-    try {
-      const commitHash = await computeCommitHash(state.roomId, state.round, role, move, nonce);
-      await currentSession.sync.submitLocalOp({
-        type: 'rps_commit',
-        playerId: role,
-        round: state.round,
-        commitHash,
-      });
-      await maybeAutoReveal(currentSession);
-    } catch (err) {
-      if (session !== currentSession) return;
-      const latestRole = currentSession.sync.getLocalRole();
-      if (currentSession.sync.getState().commits[latestRole] === null) {
-        currentSession.pendingRps = null;
-        savePendingRps(currentSession.roomId, latestRole, null);
-      }
-      setError(classifyErrorCode(err));
-    } finally {
-      currentSession.commitInFlight = false;
-      if (!disposed && session === currentSession) {
-        render();
-      }
     }
   }
 
@@ -422,6 +310,7 @@ export function mountApp(root: HTMLElement): () => void {
     dialog.scrollTop = 0;
     if (current === 'join') dialog.querySelector('input')?.focus();
     if (current === 'debug') refreshDebug();
+    if (current === 'public') lobby.startBrowser();
     if (current === 'rules' || current === 'help') {
       const active = dialog.querySelector<HTMLButtonElement>('.current');
       active?.setAttribute('aria-pressed', 'true');
@@ -438,13 +327,10 @@ export function mountApp(root: HTMLElement): () => void {
 
   function closePanel(): void {
     if (panel === 'join') clearError();
+    if (panel === 'public') lobby.stopBrowser();
     panel = null;
     dialog.close();
     dialog.replaceChildren();
-  }
-
-  function inMatch(): boolean {
-    return session?.started ?? false;
   }
 
   function render(): void {
@@ -452,7 +338,7 @@ export function mountApp(root: HTMLElement): () => void {
     const ui = getUiCopy(locale);
     document.documentElement.lang = locale;
     const errorBannerText = errorCode ? getMessages(locale).errors[errorCode] : '';
-    const playing = inMatch();
+    const playing = session?.started ?? false;
     sheet.className = playing ? 'sheet match' : 'sheet lobby';
     const menu = button('menu', ui.menu, 'menu', 'icon-btn');
     let content: string;
@@ -462,38 +348,29 @@ export function mountApp(root: HTMLElement): () => void {
     } else if (!playing) {
       const now = Date.now();
       const { forfeitRound } = syncSessionTimers(session, getHelp(locale).rules.length, now);
-      if (forfeitRound !== null) void handleRpsForfeit(session, forfeitRound);
-      if (session.freshHost && !session.rejoining) {
-        const statusLine = session.transportStatus === 'error'
-          ? button('retry', ui.retry)
-          : session.connectWaitingPeer
-            ? `<p class="waiting-text" role="status">${ui.waiting}</p>`
-            : `<p class="waiting-text" role="status">${ui.waiting}</p><p class="connect-meta">${ui.connectingVia.replace('{method}', session.connectMethod ?? 'WebRTC')}${countdownTag('connect', remainingSec(session.connectDeadlineMs, now))}</p>`;
-        content = `<nav>${button('home', ui.back, 'back', 'icon-btn')}${menu}</nav>
-          <section class="waiting"><h2>${ui.inviteFriend}</h2>
-          ${renderInvitation(panelCtx())}
-          ${statusLine}
-          ${button('join', ui.orJoin, undefined, 'quiet room-switch')}
-          </section>`;
-      } else {
-        content = `<nav>${button('home', ui.back, 'back', 'icon-btn')}${menu}</nav>` + renderConnecting({
-          locale,
-          method: session.connectMethod,
-          countdownSec: remainingSec(session.connectDeadlineMs, now),
-          waitingPeer: session.connectWaitingPeer,
-          failed: session.transportStatus === 'error',
-          timedOut: session.connectTimedOut,
-          tipIndex: session.tipIndex,
-        });
-      }
+      if (forfeitRound !== null) void handleRpsForfeit(session, forfeitRound, rpsDeps);
+      content = session.freshHost && !session.rejoining
+        ? renderWaitingHost(locale, session, panelCtx(), now, menu)
+        : `<nav>${button('home', ui.back, 'back', 'icon-btn')}${menu}</nav>` + renderConnecting({
+            locale,
+            method: session.connectMethod,
+            countdownSec: remainingSec(session.connectDeadlineMs, now),
+            waitingPeer: session.connectWaitingPeer,
+            failed: session.transportStatus === 'error',
+            timedOut: session.connectTimedOut,
+            tipIndex: session.tipIndex,
+          });
     } else {
       const now = Date.now();
       const { forfeitRound } = syncSessionTimers(session, getHelp(locale).rules.length, now);
-      if (forfeitRound !== null) void handleRpsForfeit(session, forfeitRound);
-      const state = session.sync.getState();
-      const role = session.sync.getLocalRole();
+      if (forfeitRound !== null) void handleRpsForfeit(session, forfeitRound, rpsDeps);
       content = renderMatch({
-        state, role, locale, selection, wobble: wobbleValue / 10, portrait: portrait.matches,
+        state: session.sync.getState(),
+        role: session.sync.getLocalRole(),
+        locale,
+        selection,
+        wobble: wobbleValue / 10,
+        portrait: portrait.matches,
         committing: session.commitInFlight,
         rematch: session.sync.getRematchStatus(),
         canRetryReveal: !!session.pendingRps && !session.revealInFlight && !!errorBannerText,
@@ -503,8 +380,9 @@ export function mountApp(root: HTMLElement): () => void {
         rpsCountdown: remainingSec(session.rpsDeadlineMs, now),
       });
     }
-    const alert = errorBannerText && panel !== 'join' ?
-      `<div class="alert" role="alert">${escapeHtml(errorBannerText)}${button('dismiss-error', ui.close, 'close', 'icon-btn')}</div>` : '';
+    const alert = errorBannerText && panel !== 'join'
+      ? `<div class="alert" role="alert">${escapeHtml(errorBannerText)}${button('dismiss-error', ui.close, 'close', 'icon-btn')}</div>`
+      : '';
     sheet.innerHTML = content + alert;
     if (panel === 'debug') refreshDebug();
     if (panel === 'join') {
@@ -522,12 +400,21 @@ export function mountApp(root: HTMLElement): () => void {
     if (!(event.target instanceof Element)) return;
     const el = event.target.closest<HTMLElement | SVGElement>('[data-action]');
     if (!el) return;
-    const { action, shape, move, objectId, slot } = el.dataset;
+    const { action, shape, move, objectId, slot, roomId } = el.dataset;
     switch (action) {
-      case 'menu': case 'debug': case 'help': case 'rules': case 'history': case 'leave': case 'invite': case 'join':
+      case 'menu': case 'debug': case 'help': case 'rules': case 'history': case 'leave': case 'invite': case 'join': case 'public':
         return openPanel(action);
       case 'close': return closePanel();
-      case 'create-room': return void handleCreateRoom();
+      case 'create-room': return void handleCreateRoom(false);
+      case 'create-public-room': return void handleCreateRoom(true);
+      case 'publish-room': return void lobby.publishCurrentRoom();
+      case 'unpublish-room': return void lobby.unpublishCurrentRoom();
+      case 'refresh-public-rooms': return lobby.startBrowser();
+      case 'join-public-room': {
+        const entry = lobby.findEntry(roomId);
+        if (!entry) return;
+        return void enterRoom(entry.roomId, entry.roomSecret, 'P2', false, true, false);
+      }
       case 'rematch': return void handleRematch('request');
       case 'accept-rematch': return void handleRematch('accept');
       case 'decline-rematch': return void handleRematch('decline');
@@ -574,10 +461,12 @@ export function mountApp(root: HTMLElement): () => void {
         clearError();
         return render();
       case 'rps-move':
-        if (move === 'rock' || move === 'paper' || move === 'scissors') void handleRpsPick(move);
+        if (session && (move === 'rock' || move === 'paper' || move === 'scissors')) {
+          void handleRpsPick(session, move, rpsDeps);
+        }
         return;
       case 'manual-reveal':
-        if (session) void maybeAutoReveal(session);
+        if (session) void maybeAutoReveal(session, rpsDeps);
         return;
       case 'reset-selection':
         return select({ mode: selection.mode === 'place' ? 'picker' : selection.mode === 'target' ? 'attack' : 'idle' });
@@ -585,7 +474,7 @@ export function mountApp(root: HTMLElement): () => void {
       case 'attack': return select({ mode: 'attack' });
       case 'upgrade-object': return select({ mode: 'upgrade' });
       case 'select-shape': {
-        const choice = shapes.find(item => item === shape);
+        const choice = shapes.find((item) => item === shape);
         if (choice) select({ mode: 'place', shape: choice });
         return;
       }
@@ -626,6 +515,7 @@ export function mountApp(root: HTMLElement): () => void {
     if (target instanceof HTMLSelectElement && isLocale(target.value)) {
       locale = target.value;
       saveStoredLocale(locale);
+      session?.lobbyPublisher?.setLocale(locale);
       render();
       openPanel('menu');
     }
@@ -646,18 +536,6 @@ export function mountApp(root: HTMLElement): () => void {
     }
   }
 
-  dialog.addEventListener('submit', (event) => {
-    event.preventDefault();
-    void handleJoinRoom();
-  });
-  dialog.addEventListener('cancel', closePanel);
-  dialog.addEventListener('click', event => {
-    if (event.target === dialog) closePanel();
-  });
-
-  portrait.addEventListener('change', render);
-  root.addEventListener('keydown', onKeyDown);
-
   function onHashChange(): void {
     if (typeof window === 'undefined') return;
     const parsed = parseInviteParams(window.location.hash);
@@ -669,11 +547,26 @@ export function mountApp(root: HTMLElement): () => void {
     void enterRoom(parsed.roomId, parsed.roomSecret, storedRole ?? 'P2');
   }
 
+  function onPageHide(): void {
+    lobby.unpublishBackground(session);
+  }
+
+  dialog.addEventListener('submit', (event) => {
+    event.preventDefault();
+    void handleJoinRoom();
+  });
+  dialog.addEventListener('cancel', closePanel);
+  dialog.addEventListener('click', (event) => {
+    if (event.target === dialog) closePanel();
+  });
+  portrait.addEventListener('change', render);
+  root.addEventListener('keydown', onKeyDown);
   root.addEventListener('click', onRootClick);
   root.addEventListener('change', onRootChange);
   root.addEventListener('input', onRootInput);
   if (typeof window !== 'undefined') {
     window.addEventListener('hashchange', onHashChange);
+    window.addEventListener('pagehide', onPageHide);
   }
 
   render();
@@ -688,6 +581,7 @@ export function mountApp(root: HTMLElement): () => void {
 
   return () => {
     disposed = true;
+    lobby.stopBrowser();
     closePanel();
     portrait.removeEventListener('change', render);
     root.removeEventListener('keydown', onKeyDown);
@@ -700,6 +594,7 @@ export function mountApp(root: HTMLElement): () => void {
     root.removeEventListener('input', onRootInput);
     if (typeof window !== 'undefined') {
       window.removeEventListener('hashchange', onHashChange);
+      window.removeEventListener('pagehide', onPageHide);
     }
     void teardownSession();
   };

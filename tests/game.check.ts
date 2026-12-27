@@ -47,6 +47,7 @@ import {
   type StorageLike,
 } from '../src/i18n/messages.ts';
 import { getHelp } from '../src/i18n/help.ts';
+import { renderPublicBoard } from '../src/ui/panels.ts';
 import { renderConnecting, renderMatch, type Selection } from '../src/ui/views.ts';
 import {
   renderBattlefieldSvg,
@@ -67,6 +68,19 @@ import {
   encryptRoomMessage,
   mqttTopicForRoom,
 } from '../src/net/roomCrypto.ts';
+import {
+  createLobbyHostIdentity,
+  generateShortCode,
+  LOBBY_HEARTBEAT_TTL_MS,
+  LOBBY_MAX_PAYLOAD_BYTES,
+  LOBBY_MAX_UPDATES_PER_WINDOW,
+  LobbyDirectory,
+  lobbyTopicForRoom,
+  SHORT_CODE_RE,
+  signLobbyClosedMessage,
+  signLobbyOpenMessage,
+  verifyLobbyMessage,
+} from '../src/net/publicLobby.ts';
 import { generateClientId, SyncController } from '../src/net/sync.ts';
 import type {
   TransportAdapter,
@@ -1827,6 +1841,268 @@ test('connecting screen and match countdowns render expected metadata', () => {
     offline: true, offlineCountdown: 0, offlineTimedOut: true,
   });
   assert.ok(expired.includes(getUiCopy('zh-hant').opponentLeft));
+});
+
+test('public lobby validates signed short-code listings and blocks tampering, free text, and cross-topic spoofs', async () => {
+  for (let i = 0; i < 20; i += 1) {
+    assert.match(generateShortCode(), SHORT_CODE_RE);
+  }
+
+  const now = 1_700_000_000_000;
+  const roomId = 'wp-a1b2c3d4e5f6';
+  const otherRoomId = 'wp-001122334455';
+  const roomSecret = '0123456789abcdef0123456789abcdef';
+  const code = 'AB3K-9X2M';
+  const topic = lobbyTopicForRoom(roomId);
+  const identity = await createLobbyHostIdentity();
+
+  const openMsg = await signLobbyOpenMessage(identity, {
+    roomId,
+    roomSecret,
+    code,
+    locale: 'en',
+    seq: 1,
+    createdAt: now - 5_000,
+    updatedAt: now - 1_000,
+    expiresAt: now + 50_000,
+  });
+
+  const verified = await verifyLobbyMessage(topic, JSON.stringify(openMsg), now);
+  assert.equal(verified.kind, 'open');
+
+  // Empty payload clears topic
+  const clearRes = await verifyLobbyMessage(topic, '', now);
+  assert.deepEqual(clearRes, { kind: 'clear', roomId });
+
+  // Cross-topic copy is rejected
+  const crossTopic = await verifyLobbyMessage(lobbyTopicForRoom(otherRoomId), JSON.stringify(openMsg), now);
+  assert.equal(crossTopic.kind, 'invalid');
+  assert.equal(crossTopic.reason, 'topic_mismatch');
+
+  // Tampered field fails signature check
+  const tamperedCode = await verifyLobbyMessage(topic, JSON.stringify({ ...openMsg, code: 'ZZZZ-2222' }), now);
+  assert.equal(tamperedCode.kind, 'invalid');
+  assert.equal(tamperedCode.reason, 'invalid_signature');
+
+  // Extra free-text field rejected
+  const extraField = await verifyLobbyMessage(topic, JSON.stringify({ ...openMsg, name: '<script>alert(1)</script>' }), now);
+  assert.equal(extraField.kind, 'invalid');
+  assert.equal(extraField.reason, 'unexpected_keys');
+
+  // Oversized payload rejected
+  const oversized = await verifyLobbyMessage(topic, 'x'.repeat(LOBBY_MAX_PAYLOAD_BYTES + 1), now);
+  assert.equal(oversized.kind, 'invalid');
+  assert.equal(oversized.reason, 'payload_too_large');
+
+  // Expired message rejected
+  const expiredRes = await verifyLobbyMessage(topic, JSON.stringify(openMsg), now + LOBBY_HEARTBEAT_TTL_MS + 1_000);
+  assert.equal(expiredRes.kind, 'invalid');
+
+  // Bad short code rejected even if somehow signed (via direct payload check)
+  const badCodePayload = JSON.stringify({ ...openMsg, code: 'free-text' });
+  const badCodeRes = await verifyLobbyMessage(topic, badCodePayload, now);
+  assert.equal(badCodeRes.kind, 'invalid');
+  assert.equal(badCodeRes.reason, 'bad_short_code');
+
+  // Bad topic rejected
+  const badTopicRes = await verifyLobbyMessage('world-peace/v1/lobby/not-valid', JSON.stringify(openMsg), now);
+  assert.equal(badTopicRes.kind, 'invalid');
+  assert.equal(badTopicRes.reason, 'invalid_topic');
+});
+
+test('LobbyDirectory blocks replays, host hijacks, post-close resurrection, floods, and directory overflow', async () => {
+  const now = 1_700_000_000_000;
+  const roomId = 'wp-a1b2c3d4e5f6';
+  const roomSecret = '0123456789abcdef0123456789abcdef';
+  const topic = lobbyTopicForRoom(roomId);
+  const host = await createLobbyHostIdentity();
+  const attacker = await createLobbyHostIdentity();
+  const dir = new LobbyDirectory(2);
+
+  const open1 = await verifyLobbyMessage(topic, JSON.stringify(await signLobbyOpenMessage(host, {
+    roomId, roomSecret, code: 'K7M2-P9Q4', locale: 'zh-hant', seq: 1,
+    createdAt: now - 5_000, updatedAt: now - 2_000, expiresAt: now + 50_000,
+  })), now);
+  const open2 = await verifyLobbyMessage(topic, JSON.stringify(await signLobbyOpenMessage(host, {
+    roomId, roomSecret, code: 'K7M2-P9Q4', locale: 'zh-hant', seq: 2,
+    createdAt: now - 5_000, updatedAt: now - 1_000, expiresAt: now + 55_000,
+  })), now);
+  const open3 = await verifyLobbyMessage(topic, JSON.stringify(await signLobbyOpenMessage(host, {
+    roomId, roomSecret, code: 'K7M2-P9Q4', locale: 'zh-hant', seq: 3,
+    createdAt: now - 5_000, updatedAt: now, expiresAt: now + 59_000,
+  })), now);
+  const hijack = await verifyLobbyMessage(topic, JSON.stringify(await signLobbyOpenMessage(attacker, {
+    roomId, roomSecret, code: 'FAKE-9999', locale: 'en', seq: 99,
+    createdAt: now - 1_000, updatedAt: now, expiresAt: now + 59_000,
+  })), now);
+  const fakeClose = await verifyLobbyMessage(topic, JSON.stringify(await signLobbyClosedMessage(attacker, {
+    roomId, seq: 100, createdAt: now - 1_000, updatedAt: now, expiresAt: now + 59_000,
+  })), now);
+  const realClose = await verifyLobbyMessage(topic, JSON.stringify(await signLobbyClosedMessage(host, {
+    roomId, seq: 4, createdAt: now - 5_000, updatedAt: now, expiresAt: now + 59_000,
+  })), now);
+
+  assert.equal(dir.apply(open1, now).accepted, true);
+  assert.equal(dir.apply(open2, now).accepted, true);
+  assert.equal(dir.list(now).length, 1);
+
+  // Replay older seq blocked
+  const replay = dir.apply(open1, now);
+  assert.equal(replay.accepted, false);
+  assert.equal(replay.reason, 'replayed_seq');
+
+  // Hijack open & close by attacker hostPub blocked
+  assert.equal(dir.apply(hijack, now).reason, 'host_mismatch');
+  assert.equal(dir.apply(fakeClose, now).reason, 'host_mismatch');
+  assert.equal(dir.list(now).length, 1);
+
+  // Real close removes entry and blocks resurrecting via seq 3 or seq 5
+  assert.equal(dir.apply(realClose, now).accepted, true);
+  assert.equal(dir.list(now).length, 0);
+  assert.equal(dir.apply(open3, now).reason, 'replayed_seq');
+  const open5 = await verifyLobbyMessage(topic, JSON.stringify(await signLobbyOpenMessage(host, {
+    roomId, roomSecret, code: 'K7M2-P9Q4', locale: 'zh-hant', seq: 5,
+    createdAt: now - 5_000, updatedAt: now, expiresAt: now + 59_000,
+  })), now);
+  assert.equal(dir.apply(open5, now).reason, 'already_closed');
+
+  // Directory max capacity cap
+  const id2 = 'wp-111111111111';
+  const id3 = 'wp-222222222222';
+  const id4 = 'wp-333333333333';
+  const h2 = await createLobbyHostIdentity();
+  const h3 = await createLobbyHostIdentity();
+  const h4 = await createLobbyHostIdentity();
+  assert.equal(dir.apply(await verifyLobbyMessage(lobbyTopicForRoom(id2), JSON.stringify(await signLobbyOpenMessage(h2, {
+    roomId: id2, roomSecret, code: 'BBBB-2222', locale: 'en', seq: 1,
+    createdAt: now, updatedAt: now, expiresAt: now + 50_000,
+  })), now), now).accepted, true);
+  assert.equal(dir.apply(await verifyLobbyMessage(lobbyTopicForRoom(id3), JSON.stringify(await signLobbyOpenMessage(h3, {
+    roomId: id3, roomSecret, code: 'CCCC-3333', locale: 'en', seq: 1,
+    createdAt: now, updatedAt: now, expiresAt: now + 50_000,
+  })), now), now).accepted, true);
+  const overflow = dir.apply(await verifyLobbyMessage(lobbyTopicForRoom(id4), JSON.stringify(await signLobbyOpenMessage(h4, {
+    roomId: id4, roomSecret, code: 'DDDD-4444', locale: 'en', seq: 1,
+    createdAt: now, updatedAt: now, expiresAt: now + 50_000,
+  })), now), now);
+  assert.equal(overflow.accepted, false);
+  assert.equal(overflow.reason, 'directory_full');
+
+  // Rate limit blocks update floods from same room/host
+  const floodDir = new LobbyDirectory();
+  const fh = await createLobbyHostIdentity();
+  const fId = 'wp-444444444444';
+  const fTopic = lobbyTopicForRoom(fId);
+  let lastAccepted = true;
+  let lastReason: string | undefined;
+  for (let seq = 1; seq <= LOBBY_MAX_UPDATES_PER_WINDOW + 1; seq += 1) {
+    const msg = await verifyLobbyMessage(fTopic, JSON.stringify(await signLobbyOpenMessage(fh, {
+      roomId: fId, roomSecret, code: 'EEEE-5555', locale: 'en', seq,
+      createdAt: now, updatedAt: now, expiresAt: now + 50_000,
+    })), now);
+    const res = floodDir.apply(msg, now);
+    lastAccepted = res.accepted;
+    lastReason = res.reason;
+  }
+  assert.equal(lastAccepted, false);
+  assert.equal(lastReason, 'rate_limited');
+});
+
+test('SyncController strictPeerLock blocks 3rd-party hijack and delta replays', async () => {
+  const roomId = 'wp-aabbccddeeff';
+  const outP1: WireMessage[] = [];
+  const p1 = new SyncController({
+    initialState: createInitialGameState(roomId),
+    localRole: 'P1',
+    localClientId: 'host-client-0001',
+    strictPeerLock: true,
+    sendMessage: (msg) => { outP1.push(msg); },
+  });
+  const p2 = new SyncController({
+    initialState: createInitialGameState(roomId),
+    localRole: 'P2',
+    localClientId: 'guest-client-0002',
+    strictPeerLock: true,
+    sendMessage: () => {},
+  });
+
+  await p1.handleIncomingMessage(await p2.createHelloMessage());
+  assert.equal(p1.getPeerClientId(), 'guest-client-0002');
+  assert.equal(p1.getLocalRole(), 'P1');
+
+  // 3rd party tries to flip P1's role using a lexicographically smaller clientId
+  const hashBefore = await p1.getStateHash();
+  await p1.handleIncomingMessage({
+    type: 'hello',
+    clientId: '0000-attacker',
+    sender: 'P1',
+    round: 1,
+    stateHash: hashBefore,
+  });
+  assert.equal(p1.getLocalRole(), 'P1');
+  assert.equal(p1.getPeerClientId(), 'guest-client-0002');
+
+  // Legitimate delta from P2 accepted (seq 1)
+  const p2CommitHash = 'a'.repeat(64);
+  let p2Delta: WireMessage | null = null;
+  const p2WithCapture = new SyncController({
+    initialState: createInitialGameState(roomId),
+    localRole: 'P2',
+    localClientId: 'guest-client-0002',
+    strictPeerLock: true,
+    sendMessage: (msg) => { p2Delta = msg; },
+  });
+  await p2WithCapture.submitLocalOp({ type: 'rps_commit', playerId: 'P2', round: 1, commitHash: p2CommitHash });
+  assert.ok(p2Delta);
+  await p1.handleIncomingMessage(p2Delta);
+  assert.equal(p1.getState().commits.P2, p2CommitHash);
+
+  // 3rd party tries to inject a higher-round sync_state
+  const fakeState = { ...createInitialGameState(roomId), round: 99 };
+  await p1.handleIncomingMessage({
+    type: 'sync_state',
+    clientId: '0000-attacker',
+    sender: 'P2',
+    state: fakeState,
+    stateHash: await computeStateHash(fakeState),
+  });
+  assert.equal(p1.getState().round, 1);
+
+  // Replayed delta with same seq=1 is ignored
+  const stateBeforeReplay = await p1.getStateHash();
+  await p1.handleIncomingMessage(p2Delta);
+  assert.equal(await p1.getStateHash(), stateBeforeReplay);
+});
+
+test('renderPublicBoard shows short code and locale without exposing roomSecret in HTML', () => {
+  const secret = 'deadbeefcafebabe0123456789abcdef';
+  const html = renderPublicBoard({
+    locale: 'en',
+    wobbleValue: 10,
+    joinInputDraft: '',
+    webrtcTimeoutDraft: '10000',
+    mqttBrokersDraft: '',
+    selection: { mode: 'idle' },
+    lastError: '',
+    inviteCopied: false,
+    publicStatus: 'ready',
+    publicEntries: [{
+      roomId: 'wp-a1b2c3d4e5f6',
+      roomSecret: secret,
+      code: 'K7M2-P9Q4',
+      locale: 'zh-hant',
+      hostPub: 'A'.repeat(87),
+      seq: 1,
+      createdAt: Date.now() - 8_000,
+      updatedAt: Date.now(),
+      expiresAt: Date.now() + 50_000,
+    }],
+    session: null,
+  });
+  assert.ok(html.includes('K7M2-P9Q4'));
+  assert.ok(html.includes('繁'));
+  assert.ok(html.includes('wp-a1b2c3d4e5f6'));
+  assert.ok(!html.includes(secret));
 });
 
 // ---------------------------------------------------------------------------

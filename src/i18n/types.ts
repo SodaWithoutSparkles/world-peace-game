@@ -150,4 +150,17 @@ export interface UiCopy {
   opponentLeft: string;
   accept: string;
   decline: string;
+  publicRooms: string;
+  publicRoomsEmpty: string;
+  publicRoomsHint: string;
+  publicRoomsError: string;
+  publishRoom: string;
+  unpublishRoom: string;
+  publishingRoom: string;
+  publishedRoomHint: string;
+  publishFailed: string;
+  createPublicRoom: string;
+  joinShort: string;
+  refresh: string;
+  secondsAgo: string;
 }

@@ -2,7 +2,9 @@ import { createInitialGameState } from '../game/engine.ts';
 import { GameRuleError, type PlayerId } from '../game/types.ts';
 import type { RuleErrorCode } from '../i18n/messages.ts';
 import { buildInviteUrl, generateInviteQrSvg } from '../net/invite.ts';
+import type { PublicLobbyPublisher } from '../net/lobbyClient.ts';
 import { NetworkManager } from '../net/manager.ts';
+import { generateShortCode } from '../net/publicLobby.ts';
 import { SyncController } from '../net/sync.ts';
 import type { TransportStatus } from '../net/types.ts';
 import {
@@ -23,6 +25,11 @@ import { DISCONNECT_TIMEOUT_MS, TIP_ROTATE_MS } from './timers.ts';
 export interface RoomSession {
   roomId: string;
   roomSecret: string;
+  shortCode: string;
+  isPublic: boolean;
+  lobbyPublisher: PublicLobbyPublisher | null;
+  lobbyPublishing: boolean;
+  lobbyError: boolean;
   inviteUrl: string;
   qrSvg: string;
   network: NetworkManager;
@@ -56,6 +63,7 @@ export interface CreateRoomSessionOptions {
   roomSecret: string;
   forcedRole?: PlayerId;
   freshHost: boolean;
+  isPublic?: boolean;
   webrtcTimeoutDraft: string;
   mqttBrokersDraft: string;
   mqttConnectTimeoutMs: number;
@@ -121,6 +129,7 @@ export async function createRoomSession(opts: CreateRoomSessionOptions): Promise
     initialState,
     localRole,
     localClientId: clientId,
+    strictPeerLock: opts.isPublic === true,
     sendMessage: (msg) => network.send(msg),
     onRematchChange: () => {
       if (opts.isActive(activeSession)) opts.onRender();
@@ -167,6 +176,11 @@ export async function createRoomSession(opts: CreateRoomSessionOptions): Promise
   activeSession = {
     roomId,
     roomSecret,
+    shortCode: generateShortCode(),
+    isPublic: opts.isPublic === true,
+    lobbyPublisher: null,
+    lobbyPublishing: false,
+    lobbyError: false,
     inviteUrl,
     qrSvg,
     network,
@@ -254,6 +268,13 @@ export async function createRoomSession(opts: CreateRoomSessionOptions): Promise
 
   network.onPeerJoin((peerId) => {
     if (!opts.isActive(activeSession)) return;
+    if (activeSession.lobbyPublisher) {
+      const pub = activeSession.lobbyPublisher;
+      activeSession.lobbyPublisher = null;
+      activeSession.lobbyPublishing = false;
+      activeSession.lobbyError = false;
+      void pub.unpublish();
+    }
     activeSession.started = true;
     activeSession.connectTimedOut = false;
     activeSession.connectWaitingPeer = false;
