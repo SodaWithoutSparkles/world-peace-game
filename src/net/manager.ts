@@ -11,6 +11,8 @@ import {
   type WireMessage,
 } from './types.ts';
 
+type MessageHandler = (message: WireMessage, peerId: string, isCurrentPeer: () => boolean) => void;
+
 export class NetworkManager {
   private readonly config: NetworkConfig;
   private status: TransportStatus = 'disconnected';
@@ -25,7 +27,7 @@ export class NetworkManager {
   private webrtcFallbackTimer: ReturnType<typeof setTimeout> | null = null;
   private connectionEpoch = 0;
 
-  private readonly messageHandlers = new Set<(message: WireMessage, peerId: string) => void>();
+  private readonly messageHandlers = new Set<MessageHandler>();
   private readonly statusHandlers = new Set<(status: TransportStatus) => void>();
   private readonly standbyMqttHandlers = new Set<(ready: boolean) => void>();
   private readonly peerJoinHandlers = new Set<(peerId: string) => void>();
@@ -49,13 +51,22 @@ export class NetworkManager {
     return this.activeTransport ? this.activeTransport.kind : null;
   }
 
-  onMessage(handler: (message: WireMessage, peerId: string) => void): () => void {
+  onMessage(handler: MessageHandler): () => void {
     this.messageHandlers.add(handler);
     return () => this.messageHandlers.delete(handler);
   }
 
   isStandbyMqttReady(): boolean {
     return this.standbyMqtt !== null;
+  }
+
+  // Transport discovery can find another lobby guest before the host.
+  // Keep MQTT available until the session accepts a WebRTC hello.
+  confirmWebRtcPeer(): void {
+    if (this.activeTransport?.kind !== 'webrtc' || this.status !== 'connecting_webrtc') return;
+    this.clearFallbackTimer();
+    void this.teardownStandbyMqtt();
+    this.setStatus('connected_webrtc');
   }
 
   onStandbyMqttChange(handler: (ready: boolean) => void): () => void {
@@ -181,16 +192,12 @@ export class NetworkManager {
           return null;
         }
 
-        if (this.status === 'falling_back_mqtt') {
-          return transport;
-        }
-
         this.standbyMqtt = transport;
         const token = ++this.standbyMqttToken;
+        // Continue buffering joins and leaves while WebRTC is shutting down.
         const isCurrent = (): boolean =>
           epoch === this.connectionEpoch &&
-          token === this.standbyMqttToken &&
-          this.status === 'connecting_webrtc';
+          token === this.standbyMqttToken;
 
         transport.onMessage((message, peerId) => {
           if (!isCurrent()) return;
@@ -318,24 +325,14 @@ export class NetworkManager {
         }
       }
 
-      this.attachTransport(transport, epoch);
+      const { peerJoined, messageReceived } = this.attachTransport(transport, epoch);
       this.setStatus('connected_mqtt');
 
       for (const peerId of bufferedPeers) {
-        if (epoch !== this.connectionEpoch) {
-          return;
-        }
-        for (const handler of this.peerJoinHandlers) {
-          handler(peerId);
-        }
+        peerJoined(peerId);
       }
       for (const { message, peerId } of bufferedMessages) {
-        if (epoch !== this.connectionEpoch) {
-          return;
-        }
-        for (const handler of this.messageHandlers) {
-          handler(message, peerId);
-        }
+        messageReceived(message, peerId);
       }
     } catch (err) {
       if (epoch !== this.connectionEpoch) {
@@ -346,48 +343,45 @@ export class NetworkManager {
     }
   }
 
-  private attachTransport(transport: TransportAdapter, epoch: number): void {
+  private attachTransport(transport: TransportAdapter, epoch: number) {
     this.activeTransport = transport;
     const token = ++this.activeTransportToken;
+    const isCurrent = () => epoch === this.connectionEpoch && token === this.activeTransportToken;
+    // A reconnect can reuse a peer ID while a previous hello is still queued.
+    const connections = new Map<string, symbol>();
 
-    transport.onMessage((message, peerId) => {
-      if (epoch !== this.connectionEpoch || token !== this.activeTransportToken) {
-        return;
-      }
+    const messageReceived = (message: WireMessage, peerId: string) => {
+      if (!isCurrent()) return;
+      const connection = connections.get(peerId);
+      const isCurrentPeer = () => isCurrent() && connection !== undefined && connections.get(peerId) === connection;
       for (const handler of this.messageHandlers) {
-        handler(message, peerId);
+        handler(message, peerId, isCurrentPeer);
       }
-    });
+    };
 
-    transport.onPeerJoin((peerId) => {
-      if (epoch !== this.connectionEpoch || token !== this.activeTransportToken) {
-        return;
-      }
-      if (transport.kind === 'webrtc' && this.status === 'connecting_webrtc') {
-        this.clearFallbackTimer();
-        void this.teardownStandbyMqtt();
-        this.setStatus('connected_webrtc');
-      }
+    const peerJoined = (peerId: string) => {
+      if (!isCurrent()) return;
+      connections.set(peerId, Symbol());
       for (const handler of this.peerJoinHandlers) {
         handler(peerId);
       }
-    });
+    };
 
+    transport.onMessage(messageReceived);
+    transport.onPeerJoin(peerJoined);
     transport.onPeerLeave((peerId) => {
-      if (epoch !== this.connectionEpoch || token !== this.activeTransportToken) {
-        return;
-      }
+      if (!isCurrent()) return;
+      connections.delete(peerId);
       for (const handler of this.peerLeaveHandlers) {
         handler(peerId);
       }
     });
 
     transport.onError((error) => {
-      if (epoch !== this.connectionEpoch || token !== this.activeTransportToken) {
-        return;
-      }
+      if (!isCurrent()) return;
       this.emitError(error);
     });
+    return { peerJoined, messageReceived };
   }
 
   private async resolveWebRtcFactory(): Promise<CreateWebRtcTransport> {

@@ -29,6 +29,7 @@ export interface SyncControllerOptions {
   localRole: PlayerId;
   localClientId?: string;
   strictPeerLock?: boolean;
+  storedPeerClientId?: string;
   sendMessage: (message: WireMessage) => Promise<void> | void;
   onStateChange?: (state: GameState, stateHash: string, op?: GameOp) => void;
   onRoleChange?: (role: PlayerId) => void;
@@ -42,7 +43,7 @@ export class SyncController {
   private localRole: PlayerId;
   private readonly localClientId: string;
   private strictPeerLock: boolean;
-  private peerClientId: string | null = null;
+  private peerClientId: string | null;
   private maxRemoteDeltaSeq = 0;
   private seq = 0;
   private matchId?: string;
@@ -61,6 +62,7 @@ export class SyncController {
     this.localRole = options.localRole;
     this.localClientId = options.localClientId ?? generateClientId();
     this.strictPeerLock = options.strictPeerLock ?? false;
+    this.peerClientId = this.strictPeerLock ? options.storedPeerClientId ?? null : null;
     this.sendMessageFn = options.sendMessage;
     this.onStateChangeFn = options.onStateChange;
     this.onRoleChangeFn = options.onRoleChange;
@@ -143,23 +145,28 @@ export class SyncController {
     return this.runSerialized(() => this.ensureHash());
   }
 
-  async createHelloMessage(): Promise<WireMessage> {
-    return this.runSerialized(async () => {
-      const stateHash = await this.ensureHash();
-      return {
-        type: 'hello',
-        matchId: this.matchId,
-        clientId: this.localClientId,
-        sender: this.localRole,
-        round: this.localState.round,
-        stateHash,
-      };
-    });
+  private buildHello(stateHash: string): Extract<WireMessage, { type: 'hello' }> {
+    return {
+      type: 'hello',
+      matchId: this.matchId,
+      clientId: this.localClientId,
+      sender: this.localRole,
+      round: this.localState.round,
+      stateHash,
+      ...(this.strictPeerLock && { publicRoom: true }),
+      ...(this.localRole === 'P1' && this.peerClientId && { selectedGuestId: this.peerClientId }),
+    };
+  }
+
+  async createHelloMessage(): Promise<Extract<WireMessage, { type: 'hello' }>> {
+    return this.runSerialized(async () => this.buildHello(await this.ensureHash()));
   }
 
   async onPeerConnected(): Promise<void> {
     const hello = await this.createHelloMessage();
-    await this.emitMessage(hello);
+    // A refreshed MQTT connection may reuse its client ID before the old
+    // connection's departure arrives, so the other peer won't see a join.
+    await this.emitMessage({ ...hello, requestReply: true });
   }
 
   async emitHeartbeat(): Promise<void> {
@@ -229,21 +236,52 @@ export class SyncController {
     return result;
   }
 
-  async handleIncomingMessage(raw: unknown): Promise<void> {
+  async handleIncomingMessage(
+    raw: unknown,
+    onAdmittedHello?: () => void,
+    isPeerCurrent?: () => boolean,
+  ): Promise<void> {
     if (!isWireMessageShape(raw)) {
       return;
     }
     if (raw.clientId === this.localClientId) {
       return;
     }
-    if (this.strictPeerLock && this.peerClientId !== null && raw.clientId !== this.peerClientId) {
-      return;
-    }
-
     const outgoing: WireMessage[] = [];
     await this.runSerialized(async () => {
+      // Several candidates may arrive together when standby MQTT is promoted.
+      // Check and acquire the lock in the same queue as the state transition.
+      if (raw.type === 'hello') {
+        if (isPeerCurrent && !isPeerCurrent()) return;
+        if (raw.publicRoom) this.enableStrictPeerLock();
+      }
+      if (this.strictPeerLock) {
+        if (raw.sender === this.localRole ||
+            (this.peerClientId !== null && this.peerClientId !== raw.clientId)) return;
+        if (raw.type === 'hello') {
+          if (this.localRole === 'P2' && raw.selectedGuestId !== this.localClientId) {
+            if (raw.publicRoom && !raw.selectedGuestId) outgoing.push(this.buildHello(await this.ensureHash()));
+            return;
+          }
+        } else if (!this.peerClientId) {
+          return;
+        }
+      }
       const localHash = await this.ensureHash();
       await this.processMessage(raw, localHash, outgoing);
+      if (raw.type === 'hello') {
+        // The transport may have left or been replaced during async processing.
+        // Commit the lock and notify the session in the same synchronous step.
+        if (isPeerCurrent && !isPeerCurrent()) {
+          outgoing.length = 0;
+          return;
+        }
+        if (this.strictPeerLock) this.peerClientId = raw.clientId;
+        if (raw.requestReply || (this.strictPeerLock && this.localRole === 'P1')) {
+          outgoing.unshift(this.buildHello(this.localHash));
+        }
+        onAdmittedHello?.();
+      }
     });
 
     for (let i = 0; i < outgoing.length; i += 1) {
@@ -421,9 +459,6 @@ export class SyncController {
     outgoing: WireMessage[],
   ): Promise<void> {
     if (msg.sender === this.localRole) {
-      if (this.strictPeerLock && this.distinctRoleHandshakeCompleted) {
-        return;
-      }
       const oldRole = this.localRole;
       const resolvedRole: PlayerId = this.localClientId < msg.clientId ? 'P1' : 'P2';
       if (resolvedRole !== oldRole) {
@@ -443,9 +478,6 @@ export class SyncController {
       }
     } else {
       this.distinctRoleHandshakeCompleted = true;
-    }
-    if (this.strictPeerLock && this.peerClientId === null) {
-      this.peerClientId = msg.clientId;
     }
     if (msg.stateHash !== localHash) {
       if (msg.round < this.localState.round) {
@@ -502,9 +534,6 @@ export class SyncController {
         this.localHash = nextHash;
         this.maxRemoteDeltaSeq = Math.max(this.maxRemoteDeltaSeq, msg.seq);
         this.distinctRoleHandshakeCompleted = true;
-        if (this.strictPeerLock && this.peerClientId === null) {
-          this.peerClientId = msg.clientId;
-        }
         this.onStateChangeFn?.(nextState, nextHash, msg.op);
       } catch (err) {
         this.onErrorFn?.(err instanceof Error ? err : new Error(String(err)));
@@ -521,9 +550,6 @@ export class SyncController {
         this.localHash = nextHash;
         this.maxRemoteDeltaSeq = Math.max(this.maxRemoteDeltaSeq, msg.seq);
         this.distinctRoleHandshakeCompleted = true;
-        if (this.strictPeerLock && this.peerClientId === null) {
-          this.peerClientId = msg.clientId;
-        }
         this.onStateChangeFn?.(nextState, nextHash, msg.op);
         outgoing.push(this.buildHeartbeat(nextHash));
       } catch (err) {
@@ -589,9 +615,6 @@ export class SyncController {
     if (remoteWins) {
       this.localState = msg.state;
       this.localHash = verifiedHash;
-      if (this.strictPeerLock && this.peerClientId === null) {
-        this.peerClientId = msg.clientId;
-      }
       this.onStateChangeFn?.(msg.state, verifiedHash);
     } else {
       outgoing.push(this.buildSyncState(localHash));

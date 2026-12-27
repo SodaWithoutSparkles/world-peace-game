@@ -6,7 +6,7 @@ import {
 } from '../net/lobbyClient.ts';
 import type { LobbyEntry } from '../net/publicLobby.ts';
 import type { RoomSession } from './session.ts';
-import { resolveConfiguredNetworkSettings } from './storage.ts';
+import { resolveConfiguredNetworkSettings, savePublicPeer } from './storage.ts';
 
 export interface LobbyControllerDeps {
   getSession: () => RoomSession | null;
@@ -69,6 +69,7 @@ export class LobbyController {
 
     current.isPublic = true;
     current.sync.enableStrictPeerLock();
+    savePublicPeer(current.roomId);
     current.lobbyPublishing = true;
     current.lobbyError = false;
     this.deps.onRender();

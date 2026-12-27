@@ -49,6 +49,7 @@ import {
 } from '../src/i18n/messages.ts';
 import { getHelp } from '../src/i18n/help.ts';
 import { JOIN_TIMEOUT_MS, syncSessionTimers, type TimerSessionState } from '../src/ui/timers.ts';
+import { createRoomSession } from '../src/ui/session.ts';
 import { renderDebugContent, renderPublicBoard } from '../src/ui/panels.ts';
 import { renderConnecting, renderMatch, type Selection } from '../src/ui/views.ts';
 import {
@@ -1338,6 +1339,95 @@ function waitMs(ms: number): Promise<void> {
   });
 }
 
+async function publicSession(role: PlayerId) {
+  const rtc = createMockTransport('webrtc');
+  const mqtt = createMockTransport('mqtt');
+  const noop = () => {};
+  const session = await createRoomSession({
+    roomId: generateRoomId(), roomSecret: generateRoomSecret(), forcedRole: role,
+    freshHost: role === 'P1', isPublic: true, tipCount: 1,
+    webrtcTimeoutDraft: '50', mqttBrokersDraft: '', mqttConnectTimeoutMs: 500,
+    transportFactories: {
+      createWebRtcTransport: () => rtc.adapter,
+      createMqttTransport: () => mqtt.adapter,
+    },
+    isActive: () => true, onRender: noop, onAutoReveal: noop, onResetSelection: noop,
+    onAttackFx: noop, onMatchReset: noop, onPeerJoinedRoom: noop, onClearError: noop,
+    onLastError: noop, onError: (code) => assert.fail(code),
+  });
+  await session.network.connect();
+  const hello = (clientId: string, sender: PlayerId): WireMessage => ({
+    type: 'hello', clientId, sender, round: 1, publicRoom: true, stateHash: session.stateHash,
+    ...(sender === 'P1' && { selectedGuestId: session.sync.getClientId() }),
+  });
+  return { session, rtc, mqtt, hello };
+}
+
+test('a departed guest cannot claim a public room with a queued hello', async () => {
+  const { session, rtc, mqtt, hello } = await publicSession('P1');
+  try {
+    rtc.triggerPeerJoin('old');
+    rtc.deliverMessage(hello('guest-a', 'P2'), 'old');
+    rtc.triggerPeerLeave('old');
+    rtc.triggerPeerJoin('old'); // Reusing the ID must not revive the first hello.
+    await session.sync.getStateHash();
+    assert.equal(session.sync.getPeerClientId(), null);
+    assert.equal(session.started, false);
+    assert.equal(mqtt.getDisconnected(), false);
+    rtc.triggerPeerJoin('new');
+    rtc.deliverMessage(hello('guest-b', 'P2'), 'new');
+    await session.sync.getStateHash();
+    assert.equal(session.sync.getPeerClientId(), 'guest-b');
+    assert.equal(session.started, true);
+    assert.deepEqual([...session.greetedPeers], ['new']);
+    assert.equal(session.transportStatus, 'connected_webrtc');
+    assert.equal(mqtt.getDisconnected(), true);
+  } finally {
+    await session.network.disconnect();
+  }
+});
+
+test('retry invalidates queued hellos even when the connection status stays the same', async () => {
+  const { session, rtc, hello } = await publicSession('P1');
+  try {
+    rtc.triggerPeerJoin('old');
+    rtc.deliverMessage(hello('old', 'P2'), 'old');
+    await session.network.connect();
+    await session.sync.getStateHash();
+    assert.equal(session.sync.getPeerClientId(), null);
+    assert.equal(session.started, false);
+    assert.equal(session.transportStatus, 'connecting_webrtc');
+  } finally {
+    await session.network.disconnect();
+  }
+});
+
+test('another WebRTC guest cannot block admission by the MQTT host during fallback', async () => {
+  const { session, rtc, mqtt, hello } = await publicSession('P2');
+  try {
+    mqtt.triggerPeerJoin('transient');
+    rtc.triggerPeerJoin('other-guest');
+    rtc.deliverMessage(hello('other-guest', 'P2'), 'other-guest');
+    await session.sync.getStateHash();
+    assert.equal(session.started, false);
+    assert.equal(mqtt.getDisconnected(), false);
+    // MQTT remains subscribed during the asynchronous WebRTC shutdown.
+    rtc.adapter.disconnect = async () => {
+      mqtt.triggerPeerLeave('transient');
+      mqtt.triggerPeerJoin('host');
+      mqtt.deliverMessage(hello('host', 'P1'), 'host');
+    };
+    await waitMs(90);
+    await session.sync.getStateHash();
+    assert.equal(session.transportStatus, 'connected_mqtt');
+    assert.equal(session.started, true);
+    assert.deepEqual([...session.greetedPeers], ['host']);
+    assert.equal(session.sync.getPeerClientId(), 'host');
+  } finally {
+    await session.network.disconnect();
+  }
+});
+
 test('NetworkManager waits for both transports, starts WebRTC grace window on MQTT peer, and supports manual switch', async () => {
   // 1) Idle room keeps both WebRTC and MQTT open past webrtcTimeoutMs; fallback starts only after MQTT peer arrives
   const webrtcMock1 = createMockTransport('webrtc');
@@ -1410,7 +1500,7 @@ test('NetworkManager waits for both transports, starts WebRTC grace window on MQ
   assert.equal(mgr1.getStatus(), 'disconnected');
   assert.equal(mqttMock1.getDisconnected(), true);
 
-  // 2) WebRTC joins during grace window -> cancels fallback and closes standby MQTT; manual switchToMqtt works
+  // 2) Only an admitted WebRTC peer cancels fallback and closes standby MQTT.
   const webrtcMock2 = createMockTransport('webrtc');
   const mqttMock2 = createMockTransport('mqtt');
   const mqttMock2Fallback = createMockTransport('mqtt');
@@ -1434,6 +1524,9 @@ test('NetworkManager waits for both transports, starts WebRTC grace window on MQ
   assert.equal(mqttCreatedCount, 1);
   mqttMock2.triggerPeerJoin('mqtt-peer-2');
   webrtcMock2.triggerPeerJoin('rtc-peer-2');
+  assert.equal(mgr2.getStatus(), 'connecting_webrtc');
+  assert.equal(mqttMock2.getDisconnected(), false);
+  mgr2.confirmWebRtcPeer();
   assert.equal(mgr2.getStatus(), 'connected_webrtc');
   assert.equal(mqttMock2.getDisconnected(), true);
 
@@ -2074,6 +2167,12 @@ test('public lobby validates signed short-code listings and blocks tampering, fr
 
   const verified = await verifyLobbyMessage(topic, JSON.stringify(openMsg), now);
   assert.equal(verified.kind, 'open');
+  assert.equal(topic, `world-peace/v2/lobby/${roomId}`);
+  assert.equal(openMsg.v, 2);
+  assert.deepEqual(await verifyLobbyMessage(`world-peace/v1/lobby/${roomId}`, '', now),
+    { kind: 'invalid', reason: 'invalid_topic' });
+  assert.deepEqual(await verifyLobbyMessage(topic, JSON.stringify({ ...openMsg, v: 1 }), now),
+    { kind: 'invalid', reason: 'bad_version' });
 
   // Empty payload clears topic
   const clearRes = await verifyLobbyMessage(topic, '', now);
@@ -2110,7 +2209,7 @@ test('public lobby validates signed short-code listings and blocks tampering, fr
   assert.equal(badCodeRes.reason, 'bad_short_code');
 
   // Bad topic rejected
-  const badTopicRes = await verifyLobbyMessage('world-peace/v1/lobby/not-valid', JSON.stringify(openMsg), now);
+  const badTopicRes = await verifyLobbyMessage('world-peace/v2/lobby/not-valid', JSON.stringify(openMsg), now);
   assert.equal(badTopicRes.kind, 'invalid');
   assert.equal(badTopicRes.reason, 'invalid_topic');
 });
@@ -2609,6 +2708,10 @@ test('RPS picks survive overlapping commits, delayed sends and reloads, and resp
 
 test('MQTT presence survives individual broker failures and repeated reconnects', async () => {
   await import('./mqtt.check.ts');
+});
+
+test('public admission selects one guest across transports and reconnects', async () => {
+  await import('./sync.check.ts');
 });
 
 // ---------------------------------------------------------------------------

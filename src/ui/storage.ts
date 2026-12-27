@@ -44,6 +44,19 @@ function startedStorageKey(roomId: string): string {
   return `wp_started:${roomId}`;
 }
 
+// A missing key is a private room. An empty value is a public room awaiting admission.
+export function loadPublicPeer(roomId: string): string | null {
+  return getSessionStorage()?.getItem(`wp_public_peer:${roomId}`) ?? null;
+}
+
+export function savePublicPeer(roomId: string, peerClientId = ''): void {
+  try {
+    getSessionStorage()?.setItem(`wp_public_peer:${roomId}`, peerClientId);
+  } catch {
+    // The current session still keeps its in-memory peer lock.
+  }
+}
+
 export function loadStoredStarted(roomId: string): boolean {
   return getSessionStorage()?.getItem(startedStorageKey(roomId)) === '1';
 }

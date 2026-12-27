@@ -1,7 +1,8 @@
 import type { Locale } from '../i18n/types.ts';
 
-export const LOBBY_PROTOCOL_VERSION = 1;
-export const LOBBY_TOPIC_PREFIX = 'world-peace/v1/lobby';
+// v2 hosts confirm their selected guest in the room hello.
+export const LOBBY_PROTOCOL_VERSION = 2;
+export const LOBBY_TOPIC_PREFIX = `world-peace/v${LOBBY_PROTOCOL_VERSION}/lobby`;
 export const LOBBY_WILDCARD_TOPIC = `${LOBBY_TOPIC_PREFIX}/+`;
 
 export const LOBBY_MAX_PAYLOAD_BYTES = 1024;
@@ -18,11 +19,11 @@ export const SHORT_CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 export const SHORT_CODE_RE = /^[ABCDEFGHJKLMNPQRSTUVWXYZ23456789]{4}-[ABCDEFGHJKLMNPQRSTUVWXYZ23456789]{4}$/;
 export const ROOM_ID_RE = /^wp-[a-f0-9]{12}$/;
 export const ROOM_SECRET_RE = /^[a-f0-9]{32}$/;
-export const LOBBY_TOPIC_RE = /^world-peace\/v1\/lobby\/(wp-[a-f0-9]{12})$/;
+export const LOBBY_TOPIC_RE = new RegExp(`^${LOBBY_TOPIC_PREFIX}/(wp-[a-f0-9]{12})$`);
 export const ALLOWED_LOCALES = new Set<Locale>(['zh-hant', 'zh-hans', 'en']);
 
 export interface LobbyOpenMessage {
-  v: 1;
+  v: typeof LOBBY_PROTOCOL_VERSION;
   status: 'open';
   roomId: string;
   roomSecret: string;
@@ -37,7 +38,7 @@ export interface LobbyOpenMessage {
 }
 
 export interface LobbyClosedMessage {
-  v: 1;
+  v: typeof LOBBY_PROTOCOL_VERSION;
   status: 'closed';
   roomId: string;
   hostPub: string;

@@ -7,16 +7,18 @@ import type { LobbyListingState, PublicLobbyPublisher } from '../net/lobbyClient
 import { NetworkManager } from '../net/manager.ts';
 import { generateShortCode } from '../net/publicLobby.ts';
 import { SyncController } from '../net/sync.ts';
-import type { TransportStatus } from '../net/types.ts';
+import type { TransportFactories, TransportStatus } from '../net/types.ts';
 import {
   classifyErrorCode,
   clearRoomPendingRps,
   loadOrCreateClientId,
   loadPendingRps,
+  loadPublicPeer,
   loadStoredRole,
   loadStoredStarted,
   resolveConfiguredNetworkSettings,
   savePendingRps,
+  savePublicPeer,
   saveStoredRole,
   saveStoredStarted,
   type PendingRpsSecret,
@@ -69,6 +71,7 @@ export interface CreateRoomSessionOptions {
   webrtcTimeoutDraft: string;
   mqttBrokersDraft: string;
   mqttConnectTimeoutMs: number;
+  transportFactories?: TransportFactories;
   tipCount: number;
   isActive: (candidate: RoomSession) => boolean;
   onRender: () => void;
@@ -89,6 +92,9 @@ export async function createRoomSession(opts: CreateRoomSessionOptions): Promise
   saveStoredRole(roomId, localRole);
 
   const clientId = loadOrCreateClientId(roomId);
+  const storedPeer = loadPublicPeer(roomId);
+  const isPublic = opts.isPublic === true || storedPeer !== null;
+  if (isPublic && storedPeer === null) savePublicPeer(roomId);
   const baseUrl =
     typeof window !== 'undefined'
       ? `${window.location.origin}${window.location.pathname}${window.location.search}`
@@ -118,6 +124,7 @@ export async function createRoomSession(opts: CreateRoomSessionOptions): Promise
   let activeSession!: RoomSession;
 
   const network = new NetworkManager({
+    factories: opts.transportFactories,
     roomId,
     roomSecret,
     webrtcTimeoutMs: netOpts.webrtcTimeoutMs,
@@ -131,7 +138,8 @@ export async function createRoomSession(opts: CreateRoomSessionOptions): Promise
     initialState,
     localRole,
     localClientId: clientId,
-    strictPeerLock: opts.isPublic === true,
+    strictPeerLock: isPublic,
+    storedPeerClientId: storedPeer || undefined,
     sendMessage: (msg) => network.send(msg),
     onRematchChange: () => {
       if (opts.isActive(activeSession)) opts.onRender();
@@ -197,7 +205,7 @@ export async function createRoomSession(opts: CreateRoomSessionOptions): Promise
     roomId,
     roomSecret,
     shortCode: generateShortCode(),
-    isPublic: opts.isPublic === true,
+    isPublic,
     lobbyPublisher: null,
     lobbyListing: { seq: 0, createdAt: 0 },
     lobbyPublishing: false,
@@ -230,13 +238,14 @@ export async function createRoomSession(opts: CreateRoomSessionOptions): Promise
     pendingRps,
   };
 
-  network.onMessage((msg) => {
+  network.onMessage((msg, peerId, isCurrentPeer) => {
     if (!opts.isActive(activeSession)) return;
     if (msg.type === 'sync_state') {
       activeSession.syncReconciling = true;
       opts.onRender();
     }
-    void sync.handleIncomingMessage(msg).then(() => {
+    const isCurrent = () => opts.isActive(activeSession) && isCurrentPeer();
+    void sync.handleIncomingMessage(msg, () => admitPeer(peerId), isCurrent).then(() => {
       if (!opts.isActive(activeSession)) return;
       if (activeSession.syncReconciling) {
         activeSession.syncReconciling = false;
@@ -289,8 +298,20 @@ export async function createRoomSession(opts: CreateRoomSessionOptions): Promise
     opts.onRender();
   });
 
-  network.onPeerJoin((peerId) => {
+  network.onPeerJoin(() => {
     if (!opts.isActive(activeSession)) return;
+    void sync.onPeerConnected();
+  });
+
+  function admitPeer(peerId: string): void {
+    if (activeSession.greetedPeers.has(peerId)) return;
+    activeSession.greetedPeers.add(peerId);
+    network.confirmWebRtcPeer();
+    const peerClientId = sync.getPeerClientId();
+    if (peerClientId) {
+      activeSession.isPublic = true;
+      savePublicPeer(roomId, peerClientId);
+    }
     if (activeSession.lobbyPublisher) {
       const pub = activeSession.lobbyPublisher;
       activeSession.lobbyPublisher = null;
@@ -307,16 +328,12 @@ export async function createRoomSession(opts: CreateRoomSessionOptions): Promise
     saveStoredStarted(roomId, true);
     opts.onClearError();
     opts.onPeerJoinedRoom();
-    if (!activeSession.greetedPeers.has(peerId)) {
-      activeSession.greetedPeers.add(peerId);
-      void sync.onPeerConnected();
-    }
     opts.onRender();
-  });
+  }
 
   network.onPeerLeave((peerId) => {
     if (!opts.isActive(activeSession)) return;
-    activeSession.greetedPeers.delete(peerId);
+    if (!activeSession.greetedPeers.delete(peerId)) return;
     if (!activeSession.greetedPeers.size) sync.clearRematch();
     opts.onRender();
   });

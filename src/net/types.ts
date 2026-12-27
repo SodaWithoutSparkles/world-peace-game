@@ -45,6 +45,9 @@ export type WireMessage = { matchId?: string } & (
       type: 'hello';
       clientId: string;
       sender: PlayerId;
+      publicRoom?: true;
+      selectedGuestId?: string;
+      requestReply?: true;
       round: number;
       stateHash: string;
     }

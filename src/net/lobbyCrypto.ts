@@ -74,11 +74,11 @@ function canonicalSigningInput(
 ): Uint8Array<ArrayBuffer> {
   const parts = msg.status === 'open'
     ? [
-        'wp-lobby-v1', 'open', msg.roomId, msg.roomSecret, msg.code, msg.locale,
+        `wp-lobby-v${msg.v}`, 'open', msg.roomId, msg.roomSecret, msg.code, msg.locale,
         msg.hostPub, String(msg.seq), String(msg.createdAt), String(msg.updatedAt), String(msg.expiresAt),
       ]
     : [
-        'wp-lobby-v1', 'closed', msg.roomId, msg.hostPub,
+        `wp-lobby-v${msg.v}`, 'closed', msg.roomId, msg.hostPub,
         String(msg.seq), String(msg.createdAt), String(msg.updatedAt), String(msg.expiresAt),
       ];
   const encoded = textEncoder.encode(parts.join('|'));
@@ -257,7 +257,7 @@ export async function verifyLobbyMessage(
       return { kind: 'invalid', reason: 'bad_locale' };
     }
     const unsigned: Omit<LobbyOpenMessage, 'sig'> = {
-      v: 1,
+      v: LOBBY_PROTOCOL_VERSION,
       status: 'open',
       roomId: record.roomId,
       roomSecret: record.roomSecret,
@@ -281,7 +281,7 @@ export async function verifyLobbyMessage(
   }
 
   const unsigned: Omit<LobbyClosedMessage, 'sig'> = {
-    v: 1,
+    v: LOBBY_PROTOCOL_VERSION,
     status: 'closed',
     roomId: record.roomId,
     hostPub: record.hostPub,

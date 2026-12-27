@@ -54,8 +54,17 @@ export function isWireMessageShape(raw: unknown): raw is WireMessage {
     return typeof record.requestId === 'string' && /^[a-f0-9]{32}$/.test(record.requestId) &&
       (record.decision === 'request' || record.decision === 'accept' || record.decision === 'decline');
   }
+  if (record.type === 'hello') {
+    return typeof record.round === 'number' && Number.isSafeInteger(record.round) && record.round > 0 &&
+      typeof record.stateHash === 'string' && /^[a-f0-9]{64}$/.test(record.stateHash) &&
+      (record.publicRoom === undefined || record.publicRoom === true) &&
+      (record.requestReply === undefined || record.requestReply === true) &&
+      (record.selectedGuestId === undefined ||
+        (record.publicRoom === true && record.sender === 'P1' &&
+          typeof record.selectedGuestId === 'string' && record.selectedGuestId.length > 0 &&
+          record.selectedGuestId.length <= 128));
+  }
   return (
-    record.type === 'hello' ||
     record.type === 'delta' ||
     record.type === 'heartbeat_hash' ||
     record.type === 'sync_request' ||
