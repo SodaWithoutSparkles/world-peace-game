@@ -82,3 +82,45 @@ for (const strict of [false, true]) {
   if (refreshed.out.length) await existing.sync.handleIncomingMessage(refreshed.out.shift());
   assert.equal(existing.out.length + refreshed.out.length, 0);
 }
+
+// A disconnect drops the first board after acceptance. Both controllers
+// clear their offer UI and exchange fresh hellos when the transport recovers.
+let finished = createInitialGameState('wp-recover-rematch');
+for (let round = 1; round <= 6; round++) {
+  finished = await applyGameOp(finished, {
+    type: 'rps_commit', playerId: 'P1', round, commitHash: 'a'.repeat(64),
+  });
+  finished = await applyGameOp(finished, { type: 'rps_forfeit', playerId: 'P2', round });
+  finished = await applyGameOp(finished, {
+    type: 'action', playerId: 'P1',
+    action: round <= 4 ? { type: 'build_castle' }
+      : round === 5 ? { type: 'place_object', objectType: 'gun', slot: 0, seed: 1 }
+        : { type: 'attack', attackerObjectId: finished.players.P1.objects[0].id },
+  });
+}
+assert.equal(finished.status, 'finished');
+const bus: WireMessage[] = [];
+const sendMessage = (msg: WireMessage) => { bus.push(msg); };
+const p1 = new SyncController({ initialState: finished, localRole: 'P1', sendMessage });
+const p2 = new SyncController({ initialState: finished, localRole: 'P2', sendMessage });
+await p1.respondToRematch('request');
+await p2.handleIncomingMessage(bus.shift());
+await p2.respondToRematch('accept');
+await p1.handleIncomingMessage(bus.shift());
+const dropped = bus.shift();
+assert.ok(dropped?.type === 'sync_state' && dropped.matchId);
+p1.clearRematch();
+p2.clearRematch();
+p2.clearRematch(); // Both peer leave and transport restart clear the UI.
+await p2.handleIncomingMessage({ ...dropped, matchId: 'f'.repeat(32) });
+assert.equal(p2.getState().status, 'finished');
+await p1.onPeerConnected();
+await p2.onPeerConnected();
+for (let i = 0; bus.length && i < 20; i++) {
+  const message = bus.shift()!;
+  await (message.sender === 'P1' ? p2 : p1).handleIncomingMessage(message);
+}
+assert.equal(bus.length, 0);
+assert.equal(p2.getState().status, 'playing');
+assert.equal((await p2.createHelloMessage()).matchId, dropped.matchId);
+assert.equal(await p1.getStateHash(), await p2.getStateHash());

@@ -2710,7 +2710,7 @@ test('MQTT presence survives individual broker failures and repeated reconnects'
   await import('./mqtt.check.ts');
 });
 
-test('public admission selects one guest across transports and reconnects', async () => {
+test('public admission selects one guest and accepted rematches survive a disconnect', async () => {
   await import('./sync.check.ts');
 });
 

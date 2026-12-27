@@ -49,6 +49,7 @@ export class SyncController {
   private matchId?: string;
   private rematchStatus: RematchStatus = 'idle';
   private requestId = '';
+  private pendingResetId?: string;
   private readonly onRematchChange?: () => void;
   private distinctRoleHandshakeCompleted = false;
   private readonly sendMessageFn: (message: WireMessage) => Promise<void> | void;
@@ -99,6 +100,9 @@ export class SyncController {
   }
 
   clearRematch(): void {
+    // A disconnect can separate acceptance from delivery of the new board.
+    // Keep that agreement while allowing a new offer if acceptance was lost.
+    if (this.rematchStatus === 'accepted') this.pendingResetId = this.requestId;
     this.requestId = '';
     this.rematchStatus = 'idle';
   }
@@ -352,6 +356,7 @@ export class SyncController {
     this.matchId = id;
     this.maxRemoteDeltaSeq = 0;
     this.clearRematch();
+    this.pendingResetId = undefined;
     this.localState = state;
     this.localHash = hash;
     this.onStateChangeFn?.(state, hash);
@@ -407,7 +412,8 @@ export class SyncController {
       }
       const rejoining = !this.matchId && this.localState.round === 1 &&
         this.localState.actionCount === 0 && this.localState.phase === 'rps_commit';
-      const agreed = this.rematchStatus === 'accepted' && msg.matchId === this.requestId;
+      const agreed = (this.rematchStatus === 'accepted' && msg.matchId === this.requestId) ||
+        msg.matchId === this.pendingResetId;
       if (!msg.matchId || (!agreed && !rejoining)) return;
       if (msg.type !== 'sync_state') {
         if (msg.type === 'hello' || msg.type === 'delta') {
@@ -576,7 +582,8 @@ export class SyncController {
     const verifiedHash = verified.stateHash;
 
     if (changingMatch && msg.matchId) {
-      if (this.localState.status === 'finished' && this.requestId !== msg.matchId) return;
+      if (this.localState.status === 'finished' && this.requestId !== msg.matchId &&
+          this.pendingResetId !== msg.matchId) return;
       this.startMatch(msg.matchId, msg.state, verifiedHash);
       return;
     }
