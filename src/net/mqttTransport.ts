@@ -2,6 +2,7 @@ import { connect, type MqttClient } from 'mqtt';
 import {
   decryptRoomMessage,
   encryptRoomMessage,
+  isEncryptedEnvelope,
   mqttTopicForRoom,
 } from './roomCrypto.ts';
 import {
@@ -108,6 +109,7 @@ function connectToBroker(
 
 export async function createMqttTransport(
   options: MqttTransportOptions,
+  connectBroker = connectToBroker,
 ): Promise<TransportAdapter> {
   const targetBrokers = resolveMqttBrokers(
     options.roomId,
@@ -125,7 +127,7 @@ export async function createMqttTransport(
   ));
 
   const results = await Promise.allSettled(
-    targetBrokers.map((brokerUrl) => connectToBroker(brokerUrl, topic, connectTimeoutMs, leavePayload)),
+    targetBrokers.map((brokerUrl) => connectBroker(brokerUrl, topic, connectTimeoutMs, leavePayload)),
   );
   const activeClients: MqttClient[] = [];
   const errors: string[] = [];
@@ -149,8 +151,9 @@ export async function createMqttTransport(
   const peerLeaveHandlers = new Set<(peerId: string) => void>();
   const errorHandlers = new Set<(error: Error) => void>();
   const textEncoder = new TextEncoder();
-  const seenPeers = new Map<string, string | undefined>();
-  const seenEnvelopes = new Set<string>();
+  // Each broker can independently lose its connection to either player.
+  const seenPeers = new Map<string, Map<MqttClient, string | undefined>>();
+  const seenEnvelopes = new Map<string, Set<MqttClient>>();
   const deadClients = new Set<MqttClient>();
   const MAX_ENVELOPE_BYTES = 65_536;
   const MAX_SEEN_ENVELOPES = 500;
@@ -172,7 +175,7 @@ export async function createMqttTransport(
     }
   };
 
-  const publishPresence = (reply: boolean): void => {
+  const publishPresence = (reply: boolean, target?: MqttClient): void => {
     if (!options.clientId || disconnected) return;
     void encryptRoomMessage(options.roomId, options.roomSecret, {
       type: 'join',
@@ -182,7 +185,7 @@ export async function createMqttTransport(
     }).then((envelope) => {
       if (disconnected) return;
       const serialized = JSON.stringify(envelope);
-      for (const client of activeClients) {
+      for (const client of target ? [target] : activeClients) {
         if (client.connected) {
           client.publish(topic, serialized, { qos: 1 });
         }
@@ -207,19 +210,18 @@ export async function createMqttTransport(
     }, PRESENCE_RETRY_INTERVAL_MS);
   };
 
-  const clearPeersIfNoneConnected = (): void => {
-    if (activeClients.some((c) => c.connected)) {
-      return;
-    }
-    for (const peerId of seenPeers.keys()) {
-      for (const leaveHandler of peerLeaveHandlers) {
-        leaveHandler(peerId);
-      }
-    }
-    seenPeers.clear();
+  const removePeerRoute = (peerId: string, client: MqttClient): void => {
+    const routes = seenPeers.get(peerId);
+    if (!routes?.delete(client) || routes.size > 0) return;
+    seenPeers.delete(peerId);
+    for (const handler of peerLeaveHandlers) handler(peerId);
   };
 
-  const handleIncomingPayload = (incomingTopic: string, payload: string | Buffer): void => {
+  const handleIncomingPayload = async (
+    client: MqttClient,
+    incomingTopic: string,
+    payload: string | Buffer,
+  ): Promise<void> => {
     if (disconnected || incomingTopic !== topic) {
       return;
     }
@@ -236,69 +238,68 @@ export async function createMqttTransport(
     } catch {
       return;
     }
-    if (typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)) {
-      const env = parsed as Record<string, unknown>;
-      if (typeof env.iv === 'string' && typeof env.ct === 'string') {
-        const key = `${env.iv}:${env.ct}`;
-        if (seenEnvelopes.has(key)) {
-          return;
-        }
-        seenEnvelopes.add(key);
-        if (seenEnvelopes.size > MAX_SEEN_ENVELOPES) {
-          const oldest = seenEnvelopes.values().next().value;
-          if (oldest !== undefined) seenEnvelopes.delete(oldest);
-        }
-      }
-    }
+    if (!isEncryptedEnvelope(parsed)) return;
+    const key = `${parsed.iv}:${parsed.ct}`;
+    if (seenEnvelopes.get(key)?.has(client)) return;
     type Payload =
       | (WireMessage & { connectionId?: string })
       | { type: 'leave'; clientId: string; connectionId?: string }
       | { type: 'join'; clientId: string; connectionId?: string; reply?: boolean };
-    void decryptRoomMessage<Payload>(options.roomId, options.roomSecret, parsed)
-      .then((msg) => {
-        if (disconnected) {
-          return;
-        }
-        if (typeof msg !== 'object' || msg === null || typeof msg.clientId !== 'string') {
-          return;
-        }
-        if (options.clientId && msg.clientId === options.clientId) {
-          return;
-        }
-        if (msg.type === 'leave') {
-          if (seenPeers.get(msg.clientId) === msg.connectionId && seenPeers.delete(msg.clientId)) {
-            for (const handler of peerLeaveHandlers) handler(msg.clientId);
-          }
-          return;
-        }
-        stopPresenceLoop();
-        const joining = !seenPeers.has(msg.clientId);
-        const isNewConnection = seenPeers.get(msg.clientId) !== msg.connectionId;
-        seenPeers.set(msg.clientId, msg.connectionId);
-        if (joining) {
-          for (const joinHandler of peerJoinHandlers) {
-            joinHandler(msg.clientId);
-          }
-        }
-        if (msg.type === 'join') {
-          if (isNewConnection && !msg.reply) {
-            publishPresence(true);
-          }
-          return;
-        }
-        for (const msgHandler of messageHandlers) {
-          msgHandler(msg, msg.clientId);
-        }
-      })
-      .catch(() => {
-        // Ignore undecryptable or foreign messages on shared public brokers.
-      });
+    const msg = await decryptRoomMessage<Payload>(options.roomId, options.roomSecret, parsed);
+    if (disconnected || typeof msg !== 'object' || msg === null ||
+        typeof msg.clientId !== 'string' || msg.clientId === options.clientId) return;
+
+    // MQTT reuses the same encrypted will after an automatic reconnect.
+    // Process presence per route before deduplicating game messages.
+    let routes = seenPeers.get(msg.clientId);
+    if (msg.type === 'leave') {
+      if (routes?.get(client) === msg.connectionId) removePeerRoute(msg.clientId, client);
+      return;
+    }
+    const previous = seenEnvelopes.get(key);
+    if (previous) {
+      previous.add(client);
+      if (routes?.has(client) && routes.get(client) !== msg.connectionId) return;
+    } else if (msg.type !== 'join') {
+      seenEnvelopes.set(key, new Set([client]));
+      if (seenEnvelopes.size > MAX_SEEN_ENVELOPES) {
+        const oldest = seenEnvelopes.keys().next().value;
+        if (oldest !== undefined) seenEnvelopes.delete(oldest);
+      }
+    }
+    stopPresenceLoop();
+    if (!routes) {
+      routes = new Map();
+      seenPeers.set(msg.clientId, routes);
+    }
+    const joining = routes.size === 0;
+    routes.set(client, msg.connectionId);
+    if (joining) {
+      for (const handler of peerJoinHandlers) handler(msg.clientId);
+    }
+    if (msg.type === 'join') {
+      if (!msg.reply) publishPresence(true, client);
+      return;
+    }
+
+    if (previous) return;
+    for (const handler of messageHandlers) handler(msg, msg.clientId);
   };
 
   for (const client of activeClients) {
     let reconnectAttempts = 0;
 
-    client.on('message', handleIncomingPayload);
+    // MQTT may acknowledge delivery while decryption is still pending.
+    // Process close in order, after received packets and before reconnect traffic.
+    let pending = Promise.resolve();
+    client.on('message', (incomingTopic, payload) => {
+      pending = pending
+        .then(() => handleIncomingPayload(client, incomingTopic, payload))
+        .catch(() => {
+          // Ignore undecryptable or foreign messages on shared public brokers.
+        });
+      return pending;
+    });
 
     client.on('connect', () => {
       if (disconnected) return;
@@ -309,7 +310,8 @@ export async function createMqttTransport(
           emitError(subErr);
           return;
         }
-        startPresenceLoop();
+        if (seenPeers.size > 0) publishPresence(false, client);
+        else startPresenceLoop();
       });
     });
 
@@ -321,7 +323,6 @@ export async function createMqttTransport(
         client.end(true);
         if (deadClients.size >= activeClients.length) {
           stopPresenceLoop();
-          clearPeersIfNoneConnected();
           emitError(new Error('MQTT disconnected after reconnect limit'));
         }
       }
@@ -334,7 +335,9 @@ export async function createMqttTransport(
 
     client.on('close', () => {
       if (disconnected) return;
-      clearPeersIfNoneConnected();
+      pending = pending.then(() => {
+        for (const peerId of seenPeers.keys()) removePeerRoute(peerId, client);
+      });
     });
   }
 

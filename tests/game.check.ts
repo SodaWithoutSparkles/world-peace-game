@@ -2489,6 +2489,10 @@ test('RPS picks survive overlapping commits, delayed sends and reloads, and resp
   await import('./rps.check.ts');
 });
 
+test('MQTT presence survives individual broker failures and repeated reconnects', async () => {
+  await import('./mqtt.check.ts');
+});
+
 // ---------------------------------------------------------------------------
 // Runner
 // ---------------------------------------------------------------------------
