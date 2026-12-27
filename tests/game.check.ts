@@ -47,6 +47,7 @@ import {
   type StorageLike,
 } from '../src/i18n/messages.ts';
 import { getHelp } from '../src/i18n/help.ts';
+import { JOIN_TIMEOUT_MS, syncSessionTimers, type TimerSessionState } from '../src/ui/timers.ts';
 import { renderDebugContent, renderPublicBoard } from '../src/ui/panels.ts';
 import { renderConnecting, renderMatch, type Selection } from '../src/ui/views.ts';
 import {
@@ -1928,6 +1929,38 @@ test('connecting screen and match countdowns render expected metadata', () => {
     offline: true, offlineCountdown: 0, offlineTimedOut: true,
   });
   assert.ok(expired.includes(getUiCopy('zh-hant').opponentLeft));
+});
+
+test('joining an empty room times out across transports, retry resets the deadline, hosts keep waiting', () => {
+  const state = createInitialGameState('room-join');
+  const guest: TimerSessionState = {
+    started: false, freshHost: false, transportStatus: 'connecting_webrtc',
+    connectDeadlineMs: null, connectWaitingPeer: false, connectTimedOut: false,
+    offlineDeadlineMs: null, offlineTimedOut: false, rpsTimerKey: '', rpsDeadlineMs: null,
+    rpsForfeitInFlight: false, commitInFlight: false, tipIndex: 0, tipNextAtMs: 6000,
+    greetedPeers: new Set(), sync: { getState: () => state, getLocalRole: () => 'P2' },
+  };
+  const host = { ...guest, freshHost: true };
+  syncSessionTimers(guest, 3, 0);
+  assert.equal(guest.connectDeadlineMs, JOIN_TIMEOUT_MS);
+  syncSessionTimers(guest, 3, JOIN_TIMEOUT_MS - 1);
+  assert.equal(guest.connectTimedOut, false);
+  assert.equal(syncSessionTimers(guest, 3, JOIN_TIMEOUT_MS).changed, true);
+  assert.equal(guest.connectTimedOut, true);
+  guest.connectTimedOut = false;
+  guest.connectDeadlineMs = null;
+  syncSessionTimers(guest, 3, JOIN_TIMEOUT_MS);
+  guest.transportStatus = 'connected_mqtt';
+  guest.connectWaitingPeer = true;
+  syncSessionTimers(guest, 3, JOIN_TIMEOUT_MS + 1);
+  assert.equal(guest.connectDeadlineMs, 2 * JOIN_TIMEOUT_MS);
+  assert.equal(guest.connectTimedOut, false);
+  syncSessionTimers(guest, 3, 2 * JOIN_TIMEOUT_MS);
+  assert.equal(guest.connectTimedOut, true);
+  syncSessionTimers(host, 3, 0);
+  syncSessionTimers(host, 3, 2 * JOIN_TIMEOUT_MS);
+  assert.equal(host.connectDeadlineMs, null);
+  assert.equal(host.connectTimedOut, false);
 });
 
 test('public lobby validates signed short-code listings and blocks tampering, free text, and cross-topic spoofs', async () => {

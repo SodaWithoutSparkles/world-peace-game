@@ -21,7 +21,7 @@ import {
   saveStoredStarted,
   type PendingRpsSecret,
 } from './storage.ts';
-import { DISCONNECT_TIMEOUT_MS, TIP_ROTATE_MS } from './timers.ts';
+import { TIP_ROTATE_MS } from './timers.ts';
 
 export interface RoomSession {
   roomId: string;
@@ -247,27 +247,21 @@ export async function createRoomSession(opts: CreateRoomSessionOptions): Promise
   network.onStatusChange((status) => {
     if (!opts.isActive(activeSession)) return;
     activeSession.transportStatus = status;
-    const statusNow = Date.now();
+    if (freshHost) {
+      activeSession.connectDeadlineMs = status === 'falling_back_mqtt' ? Date.now() + mqttConnectTimeoutMs : null;
+    }
     if (status === 'connecting_webrtc') {
       activeSession.connectMethod = network.isStandbyMqttReady() ? 'WebRTC + MQTT' : 'WebRTC';
-      activeSession.connectDeadlineMs = null;
       activeSession.connectWaitingPeer = false;
-      activeSession.connectTimedOut = false;
     } else if (status === 'falling_back_mqtt') {
       activeSession.connectMethod = 'MQTT';
-      activeSession.connectDeadlineMs = statusNow + mqttConnectTimeoutMs;
       activeSession.connectWaitingPeer = false;
-      activeSession.connectTimedOut = false;
     } else if (status === 'connected_mqtt') {
       activeSession.connectMethod = 'MQTT';
       activeSession.connectWaitingPeer = true;
-      activeSession.connectDeadlineMs = activeSession.started ? null : statusNow + DISCONNECT_TIMEOUT_MS;
-      activeSession.connectTimedOut = false;
     } else if (status === 'connected_webrtc') {
       activeSession.connectMethod = 'WebRTC';
       activeSession.connectWaitingPeer = false;
-      activeSession.connectDeadlineMs = null;
-      activeSession.connectTimedOut = false;
     } else if (status === 'error') {
       activeSession.connectWaitingPeer = false;
       activeSession.connectDeadlineMs = null;

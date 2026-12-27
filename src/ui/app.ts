@@ -465,6 +465,7 @@ export function mountApp(root: HTMLElement): () => void {
         clearError();
         if (session) {
           session.connectTimedOut = false;
+          session.connectDeadlineMs = null;
           session.offlineTimedOut = false;
           session.offlineDeadlineMs = session.started ? Date.now() + DISCONNECT_TIMEOUT_MS : null;
           session.tipIndex = nextRandomTip(session.tipIndex, getHelp(locale).rules.length);

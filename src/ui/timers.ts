@@ -2,6 +2,7 @@ import type { GameState, PlayerId } from '../game/types.ts';
 import type { TransportStatus } from '../net/types.ts';
 
 export const DISCONNECT_TIMEOUT_MS = 30_000;
+export const JOIN_TIMEOUT_MS = 30_000;
 export const RPS_PICK_TIMEOUT_MS = 60_000;
 export const TIP_ROTATE_MS = 6_000;
 
@@ -55,21 +56,16 @@ export function syncSessionTimers(
     current.offlineTimedOut = false;
     current.rpsDeadlineMs = null;
     current.rpsTimerKey = '';
-    if (
-      current.connectWaitingPeer &&
-      current.connectDeadlineMs !== null &&
-      now >= current.connectDeadlineMs &&
-      !current.connectTimedOut
-    ) {
+    // One deadline covers the whole join attempt, including standby and fallback.
+    if (current.freshHost || current.transportStatus === 'error' || current.connectTimedOut) {
+      return { changed: false, forfeitRound: null };
+    }
+    current.connectDeadlineMs ??= now + JOIN_TIMEOUT_MS;
+    if (now >= current.connectDeadlineMs) {
       current.connectTimedOut = true;
       return { changed: true, forfeitRound: null };
     }
-    if (
-      !current.freshHost &&
-      current.transportStatus !== 'error' &&
-      !current.connectTimedOut &&
-      now >= current.tipNextAtMs
-    ) {
+    if (now >= current.tipNextAtMs) {
       current.tipIndex = nextRandomTip(current.tipIndex, ruleCount);
       current.tipNextAtMs = now + TIP_ROTATE_MS;
       return { changed: true, forfeitRound: null };
