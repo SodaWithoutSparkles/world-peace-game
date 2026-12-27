@@ -44,7 +44,7 @@ import {
 } from '../net/types.ts';
 import { button, countdownTag, escapeHtml, renderConnecting, renderHome, renderMatch, shapes, type Selection } from './views.ts';
 import { getHelp } from '../i18n/help.ts';
-import { icon } from './art.ts';
+import { githubIcon, icon } from './art.ts';
 import { renderObjectSvg } from '../svg/sprites.ts';
 
 interface PendingRpsSecret {
@@ -348,6 +348,12 @@ export function mountApp(root: HTMLElement): () => void {
     return current.greetedPeers.size === 0 || current.transportStatus === 'error';
   }
 
+  function nextRandomTip(prev: number): number {
+    const count = getHelp(locale).rules.length;
+    if (count <= 1) return 0;
+    return (prev + 1 + Math.floor(Math.random() * (count - 1))) % count;
+  }
+
   function syncTimers(current: RoomSession, now = Date.now()): boolean {
     if (!current.started) {
       current.offlineDeadlineMs = null;
@@ -361,7 +367,7 @@ export function mountApp(root: HTMLElement): () => void {
       }
       if (!current.freshHost && current.transportStatus !== 'error' &&
           !current.connectTimedOut && now >= current.tipNextAtMs) {
-        current.tipIndex += 1;
+        current.tipIndex = nextRandomTip(current.tipIndex);
         current.tipNextAtMs = now + TIP_ROTATE_MS;
         return true;
       }
@@ -1045,7 +1051,8 @@ export function mountApp(root: HTMLElement): () => void {
     const menu = button('menu', ui.menu, 'menu', 'icon-btn');
     let content: string;
     if (!session) {
-      content = `<nav>${menu}</nav>${renderHome(locale, loading)}`;
+      const github = `<a class="icon-btn" href="https://github.com/SodaWithoutSparkles/world-peace-game" target="_blank" rel="noopener noreferrer" aria-label="GitHub" title="GitHub">${githubIcon()}</a>`;
+      content = `<nav class="home-nav">${github}${menu}</nav>${renderHome(locale, loading)}`;
     } else if (!playing) {
       const now = Date.now();
       syncTimers(session, now);
@@ -1133,12 +1140,14 @@ export function mountApp(root: HTMLElement): () => void {
           session.connectTimedOut = false;
           session.offlineTimedOut = false;
           session.offlineDeadlineMs = session.started ? Date.now() + DISCONNECT_TIMEOUT_MS : null;
+          session.tipIndex = nextRandomTip(session.tipIndex);
+          session.tipNextAtMs = Date.now() + TIP_ROTATE_MS;
           void session.network.connect();
         }
         return render();
       case 'next-tip':
         if (session) {
-          session.tipIndex += 1;
+          session.tipIndex = nextRandomTip(session.tipIndex);
           session.tipNextAtMs = Date.now() + TIP_ROTATE_MS;
           render();
         }

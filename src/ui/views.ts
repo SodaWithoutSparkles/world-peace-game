@@ -23,6 +23,10 @@ export function button(action: string, label: string, symbol?: Parameters<typeof
     ${symbol ? icon(symbol) : ''}${style === 'icon-btn' ? '' : escapeHtml(label)}</button>`;
 }
 
+declare const __APP_VERSION__: string | undefined;
+
+const appVersion = typeof __APP_VERSION__ === 'string' ? __APP_VERSION__ : '';
+
 export function renderHome(locale: Locale, loading: boolean): string {
   const msg = getMessages(locale);
   const ui = getUiCopy(locale);
@@ -33,7 +37,11 @@ export function renderHome(locale: Locale, loading: boolean): string {
     <div class="row home-actions">${loading ? ui.connecting :
       button('create-room', msg.createRoom, 'plus', 'primary') + button('join', msg.joinRoom, 'join')}</div>
     ${loading ? '' : button('help', ui.help, 'help', 'quiet')}
-  </section>`;
+  </section>
+  <footer class="home-footer">
+    ${appVersion ? `<span class="version">${escapeHtml(appVersion)}</span>` : '<span></span>'}
+    <a class="attribution" href="https://github.com/SodaWithoutSparkles" target="_blank" rel="noopener noreferrer">© 2026 SodaWithoutSparkles</a>
+  </footer>`;
 }
 
 export type CountdownKind = 'offline' | 'rps' | 'connect';
