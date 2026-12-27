@@ -17,6 +17,7 @@ function connectToBroker(
   topic: string,
   connectTimeoutMs: number,
   clientId?: string,
+  leavePayload?: string,
 ): Promise<MqttClient> {
   return new Promise((resolve, reject) => {
     let settled = false;
@@ -25,6 +26,7 @@ function connectToBroker(
       connectTimeout: connectTimeoutMs,
       reconnectPeriod: 0,
       clientId: clientId ? `wp-${clientId.slice(0, 12)}` : undefined,
+      will: leavePayload ? { topic, payload: leavePayload, qos: 1, retain: false } : undefined,
     });
 
     const cleanupListeners = (): void => {
@@ -90,6 +92,12 @@ export async function createMqttTransport(
     : DEFAULT_MQTT_BROKERS;
   const connectTimeoutMs = options.connectTimeoutMs ?? DEFAULT_MQTT_CONNECT_TIMEOUT_MS;
   const topic = await mqttTopicForRoom(options.roomId);
+  // Scope the broker's departure notice to this connection. A late will from
+  // a refreshed tab must not remove the replacement connection.
+  const connectionId = globalThis.crypto.randomUUID();
+  const leavePayload = options.clientId && JSON.stringify(await encryptRoomMessage(
+    options.roomId, options.roomSecret, { type: 'leave', clientId: options.clientId, connectionId },
+  ));
 
   let client: MqttClient | null = null;
   const errors: string[] = [];
@@ -102,6 +110,7 @@ export async function createMqttTransport(
         topic,
         connectTimeoutMs,
         options.clientId,
+        leavePayload,
       );
       break;
     } catch (err) {
@@ -118,7 +127,7 @@ export async function createMqttTransport(
   const peerJoinHandlers = new Set<(peerId: string) => void>();
   const peerLeaveHandlers = new Set<(peerId: string) => void>();
   const errorHandlers = new Set<(error: Error) => void>();
-  const seenPeers = new Set<string>();
+  const seenPeers = new Map<string, string | undefined>();
   let disconnected = false;
 
   activeClient.on('message', (incomingTopic, payload) => {
@@ -132,7 +141,8 @@ export async function createMqttTransport(
     } catch {
       return;
     }
-    void decryptRoomMessage<WireMessage>(options.roomId, options.roomSecret, parsed)
+    type Payload = (WireMessage | { type: 'leave'; clientId: string }) & { connectionId?: string };
+    void decryptRoomMessage<Payload>(options.roomId, options.roomSecret, parsed)
       .then((msg) => {
         if (disconnected) {
           return;
@@ -143,8 +153,15 @@ export async function createMqttTransport(
         if (options.clientId && msg.clientId === options.clientId) {
           return;
         }
-        if (!seenPeers.has(msg.clientId)) {
-          seenPeers.add(msg.clientId);
+        if (msg.type === 'leave') {
+          if (seenPeers.get(msg.clientId) === msg.connectionId && seenPeers.delete(msg.clientId)) {
+            for (const handler of peerLeaveHandlers) handler(msg.clientId);
+          }
+          return;
+        }
+        const joining = !seenPeers.has(msg.clientId);
+        seenPeers.set(msg.clientId, msg.connectionId);
+        if (joining) {
           for (const joinHandler of peerJoinHandlers) {
             joinHandler(msg.clientId);
           }
@@ -172,7 +189,7 @@ export async function createMqttTransport(
     if (disconnected) {
       return;
     }
-    for (const peerId of seenPeers) {
+    for (const peerId of seenPeers.keys()) {
       for (const leaveHandler of peerLeaveHandlers) {
         leaveHandler(peerId);
       }
@@ -189,7 +206,7 @@ export async function createMqttTransport(
       const envelope = await encryptRoomMessage(
         options.roomId,
         options.roomSecret,
-        message,
+        { ...message, connectionId },
       );
       const serialized = JSON.stringify(envelope);
       await new Promise<void>((resolve, reject) => {
@@ -224,6 +241,9 @@ export async function createMqttTransport(
       peerLeaveHandlers.clear();
       errorHandlers.clear();
       seenPeers.clear();
+      if (leavePayload && activeClient.connected) {
+        activeClient.publish(topic, leavePayload, { qos: 0 });
+      }
       await new Promise<void>((resolve) => {
         activeClient.end(true, () => resolve());
       });

@@ -19,7 +19,17 @@ export type TransportStatus =
   | 'disconnected'
   | 'error';
 
-export type WireMessage =
+// The first game has no matchId, so older invites still work. Rematches use
+// the accepted invitation ID to isolate traffic from previous games.
+export type WireMessage = { matchId?: string } & (
+  | {
+      type: 'rematch';
+      clientId: string;
+      sender: PlayerId;
+      stateHash: string;
+      requestId: string;
+      decision: 'request' | 'accept' | 'decline';
+    }
   | {
       type: 'hello';
       clientId: string;
@@ -58,7 +68,8 @@ export type WireMessage =
       sender: PlayerId;
       state: GameState;
       stateHash: string;
-    };
+    }
+);
 
 export interface EncryptedEnvelope {
   v: 1;

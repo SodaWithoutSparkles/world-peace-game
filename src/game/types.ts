@@ -36,6 +36,7 @@ export interface PlayerState {
 export type GameHistoryEventKind =
   | 'rps_tie'
   | 'rps_win'
+  | 'rps_forfeit'
   | 'build_castle'
   | 'place_object'
   | 'upgrade_object'
@@ -80,6 +81,7 @@ export type PlayerAction =
 export type GameOp =
   | { type: 'rps_commit'; playerId: PlayerId; round: number; commitHash: string }
   | { type: 'rps_reveal'; playerId: PlayerId; round: number; move: RpsMove; nonce: string }
+  | { type: 'rps_forfeit'; playerId: PlayerId; round: number }
   | { type: 'action'; playerId: PlayerId; action: PlayerAction };
 
 export class GameRuleError extends Error {

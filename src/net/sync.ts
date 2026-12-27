@@ -17,6 +17,9 @@ import {
 } from '../game/types.ts';
 import type { WireMessage } from './types.ts';
 
+export type RematchStatus = 'idle' | 'sent' | 'received' | 'accepted' | 'declined';
+type RematchMessage = Extract<WireMessage, { type: 'rematch' }>;
+
 const PHASE_RANK: Record<GamePhase, number> = {
   rps_commit: 0,
   rps_reveal: 1,
@@ -52,6 +55,13 @@ function isWireMessageShape(raw: unknown): raw is WireMessage {
   if (!isPlayerId(record.sender)) {
     return false;
   }
+  if (record.matchId !== undefined && (typeof record.matchId !== 'string' || !/^[a-f0-9]{32}$/.test(record.matchId))) {
+    return false;
+  }
+  if (record.type === 'rematch') {
+    return typeof record.requestId === 'string' && /^[a-f0-9]{32}$/.test(record.requestId) &&
+      (record.decision === 'request' || record.decision === 'accept' || record.decision === 'decline');
+  }
   return (
     record.type === 'hello' ||
     record.type === 'delta' ||
@@ -83,6 +93,7 @@ export interface SyncControllerOptions {
   sendMessage: (message: WireMessage) => Promise<void> | void;
   onStateChange?: (state: GameState, stateHash: string) => void;
   onRoleChange?: (role: PlayerId) => void;
+  onRematchChange?: () => void;
   onError?: (error: Error) => void;
 }
 
@@ -92,6 +103,10 @@ export class SyncController {
   private localRole: PlayerId;
   private readonly localClientId: string;
   private seq = 0;
+  private matchId?: string;
+  private rematchStatus: RematchStatus = 'idle';
+  private requestId = '';
+  private readonly onRematchChange?: () => void;
   private distinctRoleHandshakeCompleted = false;
   private readonly sendMessageFn: (message: WireMessage) => Promise<void> | void;
   private readonly onStateChangeFn?: (state: GameState, stateHash: string) => void;
@@ -106,6 +121,7 @@ export class SyncController {
     this.sendMessageFn = options.sendMessage;
     this.onStateChangeFn = options.onStateChange;
     this.onRoleChangeFn = options.onRoleChange;
+    this.onRematchChange = options.onRematchChange;
     this.onErrorFn = options.onError;
   }
 
@@ -125,6 +141,49 @@ export class SyncController {
     return this.seq;
   }
 
+  getRematchStatus(): RematchStatus {
+    return this.rematchStatus;
+  }
+
+  clearRematch(): void {
+    this.requestId = '';
+    this.rematchStatus = 'idle';
+  }
+
+  private rematchMessage(decision: RematchMessage['decision']): RematchMessage {
+    return {
+      type: 'rematch', matchId: this.matchId, requestId: this.requestId, decision,
+      sender: this.localRole, clientId: this.localClientId, stateHash: this.localHash,
+    };
+  }
+
+  async respondToRematch(decision: RematchMessage['decision']): Promise<void> {
+    const message = await this.runSerialized(async () => {
+      if (this.localState.status !== 'finished') return;
+      await this.ensureHash();
+      if (decision === 'request') {
+        if (this.rematchStatus !== 'idle') return;
+        this.requestId = generateClientId();
+        this.rematchStatus = 'sent';
+      } else {
+        if (this.rematchStatus !== 'received') return;
+        this.rematchStatus = decision === 'accept' ? 'accepted' : 'declined';
+      }
+      this.onRematchChange?.();
+      return this.rematchMessage(decision);
+    });
+    if (!message) return;
+    try {
+      await this.sendMessageFn(message);
+    } catch (error) {
+      if (this.requestId === message.requestId) {
+        this.rematchStatus = decision === 'request' ? 'idle' : 'received';
+        this.onRematchChange?.();
+      }
+      throw error;
+    }
+  }
+
   async init(): Promise<string> {
     return this.runSerialized(() => this.ensureHash());
   }
@@ -138,6 +197,7 @@ export class SyncController {
       const stateHash = await this.ensureHash();
       return {
         type: 'hello',
+        matchId: this.matchId,
         clientId: this.localClientId,
         sender: this.localRole,
         round: this.localState.round,
@@ -156,6 +216,7 @@ export class SyncController {
       const stateHash = await this.ensureHash();
       return {
         type: 'heartbeat_hash',
+        matchId: this.matchId,
         clientId: this.localClientId,
         sender: this.localRole,
         round: this.localState.round,
@@ -171,6 +232,7 @@ export class SyncController {
       const localHash = await this.ensureHash();
       return {
         type: 'sync_request',
+        matchId: this.matchId,
         clientId: this.localClientId,
         sender: this.localRole,
         localHash,
@@ -199,6 +261,7 @@ export class SyncController {
       this.onStateChangeFn?.(nextState, nextHash);
       outgoing.push({
         type: 'delta',
+        matchId: this.matchId,
         clientId: this.localClientId,
         sender: this.localRole,
         seq: this.seq,
@@ -261,6 +324,7 @@ export class SyncController {
   private buildSyncRequest(localHash: string): WireMessage {
     return {
       type: 'sync_request',
+      matchId: this.matchId,
       clientId: this.localClientId,
       sender: this.localRole,
       localHash,
@@ -272,6 +336,7 @@ export class SyncController {
   private buildSyncState(stateHash: string): WireMessage {
     return {
       type: 'sync_state',
+      matchId: this.matchId,
       clientId: this.localClientId,
       sender: this.localRole,
       state: this.localState,
@@ -282,6 +347,7 @@ export class SyncController {
   private buildHeartbeat(stateHash: string): WireMessage {
     return {
       type: 'heartbeat_hash',
+      matchId: this.matchId,
       clientId: this.localClientId,
       sender: this.localRole,
       round: this.localState.round,
@@ -290,11 +356,73 @@ export class SyncController {
     };
   }
 
+  private startMatch(id: string, state: GameState, hash: string): void {
+    this.matchId = id;
+    this.clearRematch();
+    this.localState = state;
+    this.localHash = hash;
+    this.onStateChangeFn?.(state, hash);
+  }
+
+  private async receiveRematch(msg: RematchMessage, outgoing: WireMessage[]): Promise<void> {
+    if (this.localState.status !== 'finished' || msg.sender === this.localRole ||
+        msg.stateHash !== this.localHash || msg.requestId === this.matchId) return;
+    if (msg.decision === 'request') {
+      if (this.rematchStatus === 'idle') {
+        this.requestId = msg.requestId;
+        this.rematchStatus = 'received';
+      } else if (this.rematchStatus === 'sent' && this.localRole === 'P2') {
+        // Crossing offers mean both players agreed. Use P1's request on both devices.
+        this.requestId = msg.requestId;
+        this.rematchStatus = 'accepted';
+        outgoing.push(this.rematchMessage('accept'));
+      } else return;
+      this.onRematchChange?.();
+      return;
+    }
+    if (this.rematchStatus !== 'sent' || this.requestId !== msg.requestId) return;
+    if (msg.decision === 'decline') {
+      this.rematchStatus = 'declined';
+      this.onRematchChange?.();
+      return;
+    }
+    const fresh = createInitialGameState(this.localState.roomId);
+    const hash = await computeStateHash(fresh);
+    if (this.requestId !== msg.requestId) return;
+    this.startMatch(msg.requestId, fresh, hash);
+    outgoing.push(this.buildSyncState(hash));
+  }
+
   private async processMessage(
     msg: WireMessage,
     localHash: string,
     outgoing: WireMessage[],
   ): Promise<void> {
+    const changingMatch = msg.matchId !== this.matchId;
+    if (changingMatch) {
+      // A reloaded tab starts with no match ID. Send it the active game even
+      // if both boards are empty and their state hashes happen to match.
+      if (!msg.matchId && (msg.type === 'hello' || msg.type === 'sync_request')) {
+        outgoing.push(this.buildSyncState(localHash));
+        return;
+      }
+      const rejoining = !this.matchId && this.localState.round === 1 &&
+        this.localState.phase === 'rps_commit' && !this.localState.commits[this.localRole];
+      const agreed = this.rematchStatus === 'accepted' && msg.matchId === this.requestId;
+      if (!msg.matchId || (!agreed && !rejoining)) return;
+      if (msg.type !== 'sync_state') {
+        if (msg.type === 'hello' || msg.type === 'delta') {
+          outgoing.push({ ...this.buildSyncRequest(localHash), matchId: msg.matchId });
+        }
+        return;
+      }
+    }
+
+    if (msg.type === 'rematch') {
+      await this.receiveRematch(msg, outgoing);
+      return;
+    }
+
     if (msg.type === 'hello') {
       if (msg.sender === this.localRole) {
         const oldRole = this.localRole;
@@ -380,7 +508,14 @@ export class SyncController {
         this.localState.round === msg.op.round &&
         this.localState.reveals[msg.sender] === null;
 
-      if (canApplyCommutativeCommit || canApplyCommutativeReveal) {
+      const canApplyCommutativeForfeit =
+        msg.op.type === 'rps_forfeit' &&
+        this.localState.status === 'playing' &&
+        this.localState.phase === 'rps_commit' &&
+        this.localState.round === msg.op.round &&
+        this.localState.commits[msg.sender] === null;
+
+      if (canApplyCommutativeCommit || canApplyCommutativeReveal || canApplyCommutativeForfeit) {
         try {
           const nextState = await applyGameOp(this.localState, msg.op);
           const nextHash = await computeStateHash(nextState);
@@ -462,6 +597,11 @@ export class SyncController {
         }
       }
 
+      if (changingMatch && msg.matchId) {
+        if (this.localState.status === 'finished' && this.requestId !== msg.matchId) return;
+        this.startMatch(msg.matchId, msg.state, verifiedHash);
+        return;
+      }
       if (verifiedHash === localHash) {
         return;
       }

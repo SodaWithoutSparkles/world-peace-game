@@ -13,6 +13,7 @@ import {
   applyGameOp,
   applyPlayerAction,
   createInitialGameState,
+  forfeitRpsRound,
   resolveRpsWinner,
   submitRpsCommit,
   submitRpsReveal,
@@ -37,6 +38,7 @@ import {
   formatHistoryEvent,
   getLocaleLabel,
   getMessages,
+  getUiCopy,
   isLocale,
   loadStoredLocale,
   saveStoredLocale,
@@ -44,6 +46,8 @@ import {
   type Locale,
   type StorageLike,
 } from '../src/i18n/messages.ts';
+import { getHelp } from '../src/i18n/help.ts';
+import { renderConnecting, renderMatch, type Selection } from '../src/ui/views.ts';
 import {
   renderBattlefieldSvg,
   renderLogoSvg,
@@ -566,6 +570,52 @@ test('SHA-256 commit-reveal: ties, decisive matchups, and tamper/out-of-turn rej
 // 3. Procedural SVG & Zero Freehand Input
 // ---------------------------------------------------------------------------
 
+test('the match shows only the current move, with a two-row castle and legal board targets', async () => {
+  const view = (state: GameState, selection: Selection = { mode: 'idle' }, role: PlayerId = 'P2') =>
+    renderMatch({ state, selection, role, locale: 'zh-hant', portrait: true, wobble: 1,
+      committing: false, canRetryReveal: false, offline: false });
+  const initial = createInitialGameState('mobile');
+  const opening = view(initial);
+  assert.equal(opening.match(/data-action="rps-move"/g)?.length, 3);
+  assert.ok(!/SHA-256|WebRTC|MQTT|build-castle|place-object|board-slot/.test(opening));
+  const cells = [...opening.matchAll(/translate\((-?\d+) (-?\d+)\)" data-char="(.)"/g)];
+  assert.equal(cells.length, 8);
+  assert.equal(cells.slice(0, 4).map(c => c[3]).join(''), '天下太平');
+  assert.equal(cells[0][1], cells[2][1]);
+  assert.equal(cells[1][1], cells[3][1]);
+  assert.equal(cells[0][2], cells[1][2]);
+  assert.equal(cells[2][2], cells[3][2]);
+  assert.ok(Number(cells[0][1]) < Number(cells[1][1]) && Number(cells[0][2]) < Number(cells[2][2]));
+
+  const build = await playRpsRound(initial, 'rock', 'paper');
+  assert.ok(view(build).includes('寫下「天」'));
+  assert.ok(view(build).includes('data-action="board-castle"'));
+  assert.ok(!/rps-move|place-object|upgrade-object/.test(view(build)));
+  assert.ok(!view(build, { mode: 'idle' }, 'P1').includes('build-castle'));
+
+  let state = await buildCompleteCastle(initial, 'P2');
+  state = await buildCompleteCastle(state, 'P1');
+  state = await winRoundAndAct(state, 'P2', { type: 'place_object', objectType: 'gun', slot: 3, seed: 32 });
+  state = await winRoundAndAct(state, 'P1', { type: 'place_object', objectType: 'wall', slot: 5, seed: 54 });
+  state = await playRpsRound(state, 'rock', 'paper');
+  const placing = view(state, { mode: 'place', shape: 'bomb' });
+  assert.equal(placing.match(/data-action="board-slot"/g)?.length, 5);
+  const attacking = view(state, { mode: 'target', attacker: state.players.P2.objects[0].id });
+  assert.equal(attacking.match(/data-action="board-object"/g)?.length, 1);
+  assert.ok(!attacking.includes('data-action="board-castle"'));
+});
+
+test('each language has separate rules and instructions for joining and playing', () => {
+  for (const locale of SUPPORTED_LOCALES) {
+    const { rules, howTo } = getHelp(locale);
+    assert.notEqual(getUiCopy(locale).howToPlay, getMessages(locale).rulesHeading);
+    assert.ok(rules.some(([, text]) => text.includes('天下') && text.includes('太平')));
+    assert.ok(howTo.some(([, text]) => text.includes(getMessages(locale).copyInvite)));
+    assert.ok(howTo.some(([, text]) => text.includes(getUiCopy(locale).copyDebug)));
+    assert.ok([...rules, ...howTo].every(([title, text]) => title && text));
+  }
+});
+
 test('procedural SVG renders valid deterministic & seed-varying markup for all shapes and battlefield', async () => {
   const shapes: readonly SpriteShape[] = ['castle', 'gun', 'shield', 'wall', 'bomb', 'burst'];
   for (const shape of shapes) {
@@ -722,6 +772,7 @@ test('i18n covers zh-hant, zh-hans, en with non-empty distinct strings and zero 
   const events: readonly GameHistoryEvent[] = [
     { round: 1, kind: 'rps_tie', moves: { P1: 'rock', P2: 'rock' } },
     { round: 2, kind: 'rps_win', actor: 'P1', moves: { P1: 'paper', P2: 'rock' } },
+    { round: 2, kind: 'rps_forfeit', actor: 'P2' },
     { round: 2, kind: 'build_castle', actor: 'P1' },
     { round: 6, kind: 'place_object', actor: 'P1', objectType: 'gun' },
     { round: 7, kind: 'upgrade_object', actor: 'P1', objectType: 'shield' },
@@ -934,6 +985,82 @@ async function drainPairedBus(
     }
   }
 }
+
+async function finishedPair() {
+  let state = await buildCompleteCastle(createInitialGameState('room-rematch'), 'P1');
+  state = await winRoundAndAct(state, 'P1', { type: 'place_object', objectType: 'gun', slot: 0, seed: 1 });
+  state = await winRoundAndAct(state, 'P1', { type: 'attack', attackerObjectId: state.players.P1.objects[0].id });
+  const out1: WireMessage[] = [];
+  const out2: WireMessage[] = [];
+  const p1 = new SyncController({ initialState: state, localRole: 'P1', sendMessage: msg => { out1.push(msg); } });
+  const p2 = new SyncController({ initialState: state, localRole: 'P2', sendMessage: msg => { out2.push(msg); } });
+  const drain = () => drainPairedBus(p1, p2, out1, out2, []);
+  return { p1, p2, out1, out2, drain, state };
+}
+
+test('a rematch requires both players, resets the board and rejects previous match traffic', async () => {
+  const { p1, p2, out1, out2, drain, state } = await finishedPair();
+  const oldSnapshot: WireMessage = {
+    type: 'sync_state', state, sender: 'P1', clientId: p1.getClientId(), stateHash: await p1.getStateHash(),
+  };
+  await p2.respondToRematch('accept');
+  assert.equal(out2.length, 0);
+  await p2.respondToRematch('request');
+  const request = out2[0];
+  await drain();
+  assert.equal(p1.getRematchStatus(), 'received');
+  assert.equal(p2.getRematchStatus(), 'sent');
+  assert.equal(p1.getState().status, 'finished');
+  await p1.respondToRematch('accept');
+  const acceptance = out1[0];
+  await drain();
+  assert.deepEqual(p1.getState(), createInitialGameState(state.roomId));
+  assert.deepEqual(p2.getState(), p1.getState());
+  await p1.handleIncomingMessage(request);
+  await p2.handleIncomingMessage(acceptance);
+  await p2.handleIncomingMessage(oldSnapshot);
+  await p2.respondToRematch('request');
+  assert.equal(out2.length, 0);
+  assert.equal(p2.getState().round, 1);
+  await p1.submitLocalOp({ type: 'rps_commit', playerId: 'P1', round: 1, commitHash: 'a'.repeat(64) });
+  await drain();
+  assert.equal(p2.getState().commits.P1, 'a'.repeat(64));
+  assert.equal(await p1.getStateHash(), await p2.getStateHash());
+  const reloaded = new SyncController({ initialState: createInitialGameState(state.roomId), localRole: 'P2', sendMessage: () => {} });
+  await p1.handleIncomingMessage(await reloaded.createHelloMessage());
+  await reloaded.handleIncomingMessage(out1[0]);
+  assert.deepEqual(reloaded.getState(), p1.getState());
+});
+
+test('declining or leaving preserves the result and invalidates a pending rematch', async () => {
+  const { p1, p2, drain, out2, state } = await finishedPair();
+  await p1.respondToRematch('request');
+  await drain();
+  await p2.respondToRematch('decline');
+  await drain();
+  assert.equal(p1.getRematchStatus(), 'declined');
+  assert.deepEqual(p2.getState(), state);
+  p1.clearRematch();
+  p2.clearRematch();
+  await p1.respondToRematch('request');
+  await drain();
+  await p2.respondToRematch('accept');
+  p1.clearRematch();
+  await p1.handleIncomingMessage(out2[0]);
+  assert.deepEqual(p1.getState(), state);
+  assert.equal(p1.getRematchStatus(), 'idle');
+});
+
+test('simultaneous rematch requests start one shared game', async () => {
+  const { p1, p2, drain } = await finishedPair();
+  await Promise.all([p1.respondToRematch('request'), p2.respondToRematch('request')]);
+  await drain();
+  assert.equal(p1.getState().phase, 'rps_commit');
+  assert.equal(p2.getState().phase, 'rps_commit');
+  const first = await p1.createHelloMessage();
+  assert.ok(first.matchId);
+  assert.equal(first.matchId, (await p2.createHelloMessage()).matchId);
+});
 
 test('SyncController fast-path deltas and concurrent commutative RPS converge without full snapshots', async () => {
   const roomId = 'room-sync-fast';
@@ -1572,6 +1699,134 @@ test('regression: pre-hello RPS commit + duplicate P2 role collision resets orph
   assert.equal(errorsB.length, 1);
   assert.ok(errorsB[0].message.includes('claiming local role'));
   assert.equal(await peerB.getStateHash(), hashBeforeSpoofB);
+});
+
+test('rps_forfeit ends commit phase for opponent, validates cleanly, and converges over sync race', async () => {
+  const roomId = 'room-forfeit';
+  const base = createInitialGameState(roomId);
+
+  // Engine guards
+  assert.throws(
+    () => forfeitRpsRound(base, { playerId: 'P1', round: 1 }),
+    (err: unknown) => err instanceof GameRuleError && err.code === 'OPPONENT_NOT_COMMITTED',
+  );
+  const oppCommitted = submitRpsCommit(base, { playerId: 'P2', round: 1, commitHash: 'b'.repeat(64) });
+  assert.throws(
+    () => forfeitRpsRound(oppCommitted, { playerId: 'P1', round: 2 }),
+    (err: unknown) => err instanceof GameRuleError && err.code === 'WRONG_ROUND',
+  );
+  const committed = submitRpsCommit(base, { playerId: 'P1', round: 1, commitHash: 'a'.repeat(64) });
+  assert.throws(
+    () => forfeitRpsRound(committed, { playerId: 'P1', round: 1 }),
+    (err: unknown) => err instanceof GameRuleError && err.code === 'DUPLICATE_COMMIT',
+  );
+
+  const forfeited = await applyGameOp(oppCommitted, { type: 'rps_forfeit', playerId: 'P1', round: 1 });
+  assert.equal(forfeited.phase, 'action');
+  assert.equal(forfeited.pendingActionPlayer, 'P2');
+  assert.deepEqual(forfeited.commits, { P1: null, P2: null });
+  assert.deepEqual(forfeited.reveals, { P1: null, P2: null });
+  assert.deepEqual(forfeited.history.at(-1), { round: 1, kind: 'rps_forfeit', actor: 'P1' });
+  assert.equal(validateGameState(forfeited), true);
+
+  // Invalid if winner/loser mismatched or commit left behind
+  assert.equal(validateGameState({ ...forfeited, pendingActionPlayer: 'P1' }), false);
+  assert.equal(validateGameState({ ...forfeited, commits: { P1: null, P2: 'b'.repeat(64) } }), false);
+  assert.throws(
+    () => forfeitRpsRound(forfeited, { playerId: 'P2', round: 1 }),
+    (err: unknown) => err instanceof GameRuleError && err.code === 'INVALID_PHASE',
+  );
+
+  // P2 commits first, P1 receives it, then P1 forfeits -> converges without error
+  const out1: WireMessage[] = [];
+  const out2: WireMessage[] = [];
+  const errors1: Error[] = [];
+  const p1 = new SyncController({
+    initialState: createInitialGameState(roomId),
+    localRole: 'P1',
+    localClientId: 'forfeit-p1',
+    sendMessage: (m) => { out1.push(m); },
+    onError: (e) => errors1.push(e),
+  });
+  const p2 = new SyncController({
+    initialState: createInitialGameState(roomId),
+    localRole: 'P2',
+    localClientId: 'forfeit-p2',
+    sendMessage: (m) => { out2.push(m); },
+  });
+  await p1.init();
+  await p2.init();
+  const log: WireMessage[] = [];
+  await p2.submitLocalOp({ type: 'rps_commit', playerId: 'P2', round: 1, commitHash: 'c'.repeat(64) });
+  await drainPairedBus(p1, p2, out1, out2, log);
+  await p1.submitLocalOp({ type: 'rps_forfeit', playerId: 'P1', round: 1 });
+  await drainPairedBus(p1, p2, out1, out2, log);
+
+  assert.equal(errors1.length, 0);
+  assert.equal(p1.getState().phase, 'action');
+  assert.equal(p2.getState().phase, 'action');
+  assert.equal(p1.getState().pendingActionPlayer, 'P2');
+  assert.equal(p2.getState().pendingActionPlayer, 'P2');
+  assert.equal(await p1.getStateHash(), await p2.getStateHash());
+
+  // Cannot spoof a forfeit for the opponent
+  const hashBeforeSpoof = await p1.getStateHash();
+  await p1.handleIncomingMessage({
+    type: 'delta',
+    clientId: p2.getClientId(),
+    sender: 'P2',
+    seq: 99,
+    op: { type: 'rps_forfeit', playerId: 'P1', round: 2 },
+    prevHash: hashBeforeSpoof,
+    stateHash: 'd'.repeat(64),
+  });
+  assert.ok(errors1.length >= 1);
+  assert.equal(await p1.getStateHash(), hashBeforeSpoof);
+});
+
+test('connecting screen and match countdowns render expected metadata', () => {
+  const connecting = renderConnecting({
+    locale: 'en',
+    method: 'WebRTC',
+    countdownSec: 9,
+    waitingPeer: false,
+    failed: false,
+    timedOut: false,
+    tipIndex: 0,
+  });
+  assert.ok(connecting.includes('Connecting via WebRTC'));
+  assert.ok(connecting.includes('data-countdown="connect">9s<'));
+  assert.ok(connecting.includes(getHelp('en').rules[0][0]));
+
+  const base = createInitialGameState('room-ui-timers');
+  const rpsWaitingBoth = renderMatch({
+    state: base, role: 'P1', locale: 'zh-hant', selection: { mode: 'idle' },
+    portrait: true, wobble: 1, committing: false, canRetryReveal: false,
+    offline: false, rpsCountdown: 58,
+  });
+  assert.ok(!rpsWaitingBoth.includes('data-countdown="rps"'));
+
+  const rpsOpponentReady = submitRpsCommit(base, { playerId: 'P2', round: 1, commitHash: 'a'.repeat(64) });
+  const rps = renderMatch({
+    state: rpsOpponentReady, role: 'P1', locale: 'zh-hant', selection: { mode: 'idle' },
+    portrait: true, wobble: 1, committing: false, canRetryReveal: false,
+    offline: false, rpsCountdown: 58,
+  });
+  assert.ok(rps.includes('data-countdown="rps">58s<'));
+
+  const off = renderMatch({
+    state: base, role: 'P1', locale: 'zh-hant', selection: { mode: 'idle' },
+    portrait: true, wobble: 1, committing: false, canRetryReveal: false,
+    offline: true, offlineCountdown: 27, offlineTimedOut: false,
+  });
+  assert.ok(off.includes('data-countdown="offline">27s<'));
+
+  const expired = renderMatch({
+    state: base, role: 'P1', locale: 'zh-hant', selection: { mode: 'idle' },
+    portrait: true, wobble: 1, committing: false, canRetryReveal: false,
+    offline: true, offlineCountdown: 0, offlineTimedOut: true,
+  });
+  assert.ok(expired.includes(getUiCopy('zh-hant').opponentLeft));
 });
 
 // ---------------------------------------------------------------------------

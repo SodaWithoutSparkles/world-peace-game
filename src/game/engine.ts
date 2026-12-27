@@ -25,6 +25,7 @@ const VALID_PHASES: ReadonlySet<string> = new Set(['rps_commit', 'rps_reveal', '
 const VALID_HISTORY_KINDS: ReadonlySet<string> = new Set([
   'rps_tie',
   'rps_win',
+  'rps_forfeit',
   'build_castle',
   'place_object',
   'upgrade_object',
@@ -256,6 +257,42 @@ export async function submitRpsReveal(
   return next;
 }
 
+export function forfeitRpsRound(
+  state: GameState,
+  input: { playerId: PlayerId; round: number },
+): GameState {
+  const { playerId, round } = input;
+  if (state.status === 'finished' || state.phase !== 'rps_commit') {
+    throw new GameRuleError('Cannot forfeit RPS outside rps_commit phase', 'INVALID_PHASE');
+  }
+  if (!isPlayerId(playerId)) {
+    throw new GameRuleError('Invalid playerId', 'INVALID_PLAYER');
+  }
+  if (round !== state.round) {
+    throw new GameRuleError(`Forfeit round ${round} does not match current round ${state.round}`, 'WRONG_ROUND');
+  }
+  if (state.commits[playerId] !== null) {
+    throw new GameRuleError(`Player ${playerId} has already committed for round ${round}`, 'DUPLICATE_COMMIT');
+  }
+
+  const winnerId: PlayerId = playerId === 'P1' ? 'P2' : 'P1';
+  if (state.commits[winnerId] === null) {
+    throw new GameRuleError('Cannot forfeit RPS before the opponent has committed', 'OPPONENT_NOT_COMMITTED');
+  }
+
+  const next = cloneGameState(state);
+  next.commits = { P1: null, P2: null };
+  next.reveals = { P1: null, P2: null };
+  next.pendingActionPlayer = winnerId;
+  next.phase = 'action';
+  next.history.push({
+    round: next.round,
+    kind: 'rps_forfeit',
+    actor: playerId,
+  });
+  return next;
+}
+
 export function applyPlayerAction(
   state: GameState,
   playerId: PlayerId,
@@ -474,6 +511,12 @@ export async function applyGameOp(state: GameState, op: GameOp): Promise<GameSta
       nonce: op.nonce,
     });
   }
+  if (op.type === 'rps_forfeit') {
+    return forfeitRpsRound(state, {
+      playerId: op.playerId,
+      round: op.round,
+    });
+  }
   if (op.type === 'action') {
     return applyPlayerAction(state, op.playerId, op.action);
   }
@@ -676,17 +719,31 @@ export function validateGameState(state: unknown): state is GameState {
       return false;
     }
   } else if (state.phase === 'action') {
-    if (
-      !isValidCommitHash(p1Commit) ||
-      !isValidCommitHash(p2Commit) ||
-      !isValidRevealEntry(p1Reveal) ||
-      !isValidRevealEntry(p2Reveal)
-    ) {
-      return false;
-    }
-    const rpsWinner = resolveRpsWinner(p1Reveal.move, p2Reveal.move);
-    if (rpsWinner === null || state.pendingActionPlayer !== rpsWinner) {
-      return false;
+    const hasFullRps =
+      isValidCommitHash(p1Commit) &&
+      isValidCommitHash(p2Commit) &&
+      isValidRevealEntry(p1Reveal) &&
+      isValidRevealEntry(p2Reveal);
+    if (hasFullRps) {
+      const rpsWinner = resolveRpsWinner(p1Reveal.move, p2Reveal.move);
+      if (rpsWinner === null || state.pendingActionPlayer !== rpsWinner) {
+        return false;
+      }
+    } else {
+      const last = Array.isArray(state.history) ? state.history.at(-1) : undefined;
+      const loser: PlayerId = state.pendingActionPlayer === 'P1' ? 'P2' : 'P1';
+      if (
+        p1Commit !== null ||
+        p2Commit !== null ||
+        p1Reveal !== null ||
+        p2Reveal !== null ||
+        !isPlainObject(last) ||
+        last.round !== state.round ||
+        last.kind !== 'rps_forfeit' ||
+        last.actor !== loser
+      ) {
+        return false;
+      }
     }
   }
 
