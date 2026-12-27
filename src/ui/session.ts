@@ -3,7 +3,7 @@ import { GameRuleError, type PlayerId } from '../game/types.ts';
 import type { RuleErrorCode } from '../i18n/messages.ts';
 import { buildAttackFx, type AttackFx } from '../svg/attackFx.ts';
 import { buildInviteUrl, generateInviteQrSvg } from '../net/invite.ts';
-import type { PublicLobbyPublisher } from '../net/lobbyClient.ts';
+import type { LobbyListingState, PublicLobbyPublisher } from '../net/lobbyClient.ts';
 import { NetworkManager } from '../net/manager.ts';
 import { generateShortCode } from '../net/publicLobby.ts';
 import { SyncController } from '../net/sync.ts';
@@ -29,6 +29,7 @@ export interface RoomSession {
   shortCode: string;
   isPublic: boolean;
   lobbyPublisher: PublicLobbyPublisher | null;
+  lobbyListing: LobbyListingState;
   lobbyPublishing: boolean;
   lobbyError: boolean;
   inviteUrl: string;
@@ -198,6 +199,7 @@ export async function createRoomSession(opts: CreateRoomSessionOptions): Promise
     shortCode: generateShortCode(),
     isPublic: opts.isPublic === true,
     lobbyPublisher: null,
+    lobbyListing: { seq: 0, createdAt: 0 },
     lobbyPublishing: false,
     lobbyError: false,
     inviteUrl,

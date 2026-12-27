@@ -5,5 +5,6 @@ export {
 } from './lobbyBrowser.ts';
 export {
   PublicLobbyPublisher,
+  type LobbyListingState,
   type PublicLobbyPublisherOptions,
 } from './lobbyPublisher.ts';

@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { dirname, extname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -69,6 +70,8 @@ import {
   parseInviteParams,
 } from '../src/net/invite.ts';
 import { NetworkManager } from '../src/net/manager.ts';
+import { PublicLobbyPublisher } from '../src/net/lobbyPublisher.ts';
+import type { MqttClient } from 'mqtt';
 import {
   decryptRoomMessage,
   encryptRoomMessage,
@@ -1961,6 +1964,88 @@ test('joining an empty room times out across transports, retry resets the deadli
   syncSessionTimers(host, 3, 2 * JOIN_TIMEOUT_MS);
   assert.equal(host.connectDeadlineMs, null);
   assert.equal(host.connectTimedOut, false);
+});
+
+test('republishing the same room survives close and clear on an existing public board', async () => {
+  const messages: string[] = [];
+  const options = {
+    roomId: generateRoomId(), roomSecret: generateRoomSecret(), code: generateShortCode(),
+    locale: 'en' as const, listing: { seq: 0, createdAt: 0 },
+    connect: async () => Object.assign(new EventEmitter(), {
+      connected: true,
+      publish(_topic: string, payload: string, _opts: unknown, done: () => void) {
+        messages.push(payload);
+        done();
+      },
+      end(_force: boolean, done: () => void) { done(); },
+    }) as unknown as MqttClient,
+  };
+  const first = new PublicLobbyPublisher(options);
+  const second = new PublicLobbyPublisher(options);
+  try {
+    await first.publish();
+    await Promise.all([first.unpublish(), second.publish()]);
+    const board = new LobbyDirectory();
+    const topic = lobbyTopicForRoom(options.roomId);
+    const events = await Promise.all(messages.map((payload) => verifyLobbyMessage(topic, payload)));
+    assert.deepEqual(events.map(event => event.kind), ['open', 'closed', 'clear', 'open']);
+    for (const event of events) assert.equal(board.apply(event).accepted, true);
+    assert.equal(board.list()[0].seq, 3);
+    assert.equal(board.apply(events[1]).reason, 'replayed_seq');
+    assert.equal(board.list()[0].roomId, options.roomId);
+  } finally {
+    await first.unpublish();
+    await second.unpublish();
+  }
+});
+
+test('a failed lobby clear releases republishing on socket close or missing acknowledgements', async () => {
+  for (const failure of ['close', 'timeout']) {
+    let connections = 0;
+    const ends: boolean[] = [];
+    const options = {
+      roomId: generateRoomId(), roomSecret: generateRoomSecret(), code: generateShortCode(),
+      locale: 'en' as const, listing: { seq: 0, createdAt: 0 },
+      connectTimeoutMs: failure === 'close' ? 5000 : 50,
+      connect: async () => {
+        const first = ++connections === 1;
+        const client = Object.assign(new EventEmitter(), {
+          connected: true,
+          publish(_topic: string, payload: string, _opts: unknown, done: () => void) {
+            if (!first || (payload && JSON.parse(payload).status === 'open')) return done();
+            if (!payload && failure === 'close') {
+              client.connected = false;
+              client.emit('close');
+            }
+            // No callback for either of the first publisher's close packets.
+          },
+          end(force: boolean, done?: () => void) {
+            ends.push(force);
+            done?.();
+          },
+        });
+        return client as unknown as MqttClient;
+      },
+    };
+    const first = new PublicLobbyPublisher(options);
+    const second = new PublicLobbyPublisher(options);
+    await first.publish();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([
+        Promise.all([first.unpublish(), second.publish()]),
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => reject(new Error(`republish stalled after ${failure}`)), 1000);
+        }),
+      ]);
+      assert.deepEqual(ends, [true]);
+      assert.equal(connections, 2);
+      assert.equal(second.isActive(), true);
+    } finally {
+      clearTimeout(timer);
+      await second.unpublish();
+    }
+  }
 });
 
 test('public lobby validates signed short-code listings and blocks tampering, free text, and cross-topic spoofs', async () => {

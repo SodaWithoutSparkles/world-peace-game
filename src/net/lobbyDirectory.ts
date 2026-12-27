@@ -12,6 +12,7 @@ import {
 interface RoomGuard {
   hostPub: string;
   maxSeq: number;
+  createdAt: number;
   closed: boolean;
   lastSeenAt: number;
 }
@@ -58,7 +59,9 @@ export class LobbyDirectory {
       if (msg.seq <= guard.maxSeq) {
         return { changed: false, accepted: false, reason: 'replayed_seq' };
       }
-      if (guard.closed) {
+      // A host may republish with a new creation time and a higher sequence.
+      // A late heartbeat from the closed listing must never reopen it.
+      if (msg.createdAt < guard.createdAt || (guard.closed && msg.createdAt === guard.createdAt)) {
         return { changed: false, accepted: false, reason: 'already_closed' };
       }
     }
@@ -67,6 +70,7 @@ export class LobbyDirectory {
       this.guards.set(msg.roomId, {
         hostPub: msg.hostPub,
         maxSeq: msg.seq,
+        createdAt: msg.createdAt,
         closed: true,
         lastSeenAt: now,
       });
@@ -84,6 +88,7 @@ export class LobbyDirectory {
     this.guards.set(openMsg.roomId, {
       hostPub: openMsg.hostPub,
       maxSeq: openMsg.seq,
+      createdAt: openMsg.createdAt,
       closed: false,
       lastSeenAt: now,
     });

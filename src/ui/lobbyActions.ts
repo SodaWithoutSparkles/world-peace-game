@@ -76,6 +76,7 @@ export class LobbyController {
     const { webrtcTimeoutDraft, mqttBrokersDraft, mqttConnectTimeoutMs } = this.deps.getNetworkDrafts();
     const { mqttBrokers } = resolveConfiguredNetworkSettings(webrtcTimeoutDraft, mqttBrokersDraft);
     const publisher = new PublicLobbyPublisher({
+      listing: current.lobbyListing,
       roomId: current.roomId,
       roomSecret: current.roomSecret,
       code: current.shortCode,
@@ -95,6 +96,7 @@ export class LobbyController {
       current.lobbyError = false;
       this.deps.onRender();
     } catch {
+      await publisher.unpublish();
       if (this.deps.isDisposed() || this.deps.getSession() !== current || current.lobbyPublisher !== publisher) {
         return;
       }
