@@ -1,3 +1,4 @@
+import { BOT_DIFFICULTIES, type BotDifficulty } from '../bot/bot.ts';
 import type { PlayerAction, PlayerId } from '../game/types.ts';
 import { getHelp } from '../i18n/help.ts';
 import {
@@ -18,6 +19,7 @@ import {
 import { DEFAULT_MQTT_BROKERS } from '../net/types.ts';
 import { attackFxDurationMs, type AttackFx } from '../svg/attackFx.ts';
 import { githubIcon, icon } from './art.ts';
+import { createBotMatch, type BotMatch } from './botMatch.ts';
 import { copyTextWithFallback } from './clipboard.ts';
 import { LobbyController } from './lobbyActions.ts';
 import {
@@ -29,7 +31,7 @@ import {
   type PanelRenderContext,
 } from './panels.ts';
 import { handleRpsForfeit, handleRpsPick, maybeAutoReveal, type RpsActionDeps } from './rpsActions.ts';
-import { createRoomSession, type RoomSession } from './session.ts';
+import { createRoomSession, type CreateRoomSessionOptions, type RoomSession } from './session.ts';
 import {
   classifyErrorCode,
   loadStoredRole,
@@ -79,6 +81,8 @@ export function mountApp(root: HTMLElement): () => void {
   let attackFxTimer: ReturnType<typeof setTimeout> | null = null;
   let tickTimer: ReturnType<typeof setInterval> | null = null;
   let session: RoomSession | null = null;
+  let botMatch: BotMatch | null = null;
+  let botDifficulty: BotDifficulty | null = null;
   let disposed = false;
 
   const portrait = window.matchMedia('(max-aspect-ratio: 1/1)');
@@ -121,6 +125,7 @@ export function mountApp(root: HTMLElement): () => void {
       publicStatus: lobby.status,
       publicEntries: lobby.entries,
       session,
+      isBot: botDifficulty !== null,
     };
   }
 
@@ -179,6 +184,11 @@ export function mountApp(root: HTMLElement): () => void {
       clearInterval(tickTimer);
       tickTimer = null;
     }
+    if (botMatch) {
+      botMatch.stop();
+      botMatch = null;
+      botDifficulty = null;
+    }
     if (!session) return;
     const prev = session;
     session = null;
@@ -214,24 +224,23 @@ export function mountApp(root: HTMLElement): () => void {
     }
   }
 
-  async function startRoom(
+  function sessionCreateOptions(
     roomId: string,
     roomSecret: string,
-    forcedRole?: PlayerId,
-    freshHost = false,
-    isPublic = false,
-  ): Promise<void> {
-    clearError();
-    const previous = teardownSession();
-    render();
-    await previous;
-
-    const activeSession = await createRoomSession({
+    options: {
+      forcedRole?: PlayerId;
+      freshHost?: boolean;
+      isPublic?: boolean;
+      transportFactories?: CreateRoomSessionOptions['transportFactories'];
+    } = {},
+  ): CreateRoomSessionOptions {
+    return {
       roomId,
       roomSecret,
-      forcedRole,
-      freshHost,
-      isPublic,
+      forcedRole: options.forcedRole,
+      freshHost: options.freshHost ?? false,
+      isPublic: options.isPublic ?? false,
+      transportFactories: options.transportFactories,
       webrtcTimeoutDraft,
       mqttBrokersDraft,
       mqttConnectTimeoutMs,
@@ -255,7 +264,26 @@ export function mountApp(root: HTMLElement): () => void {
       onLastError: (message) => {
         lastError = message;
       },
-    });
+    };
+  }
+
+  async function startRoom(
+    roomId: string,
+    roomSecret: string,
+    forcedRole?: PlayerId,
+    freshHost = false,
+    isPublic = false,
+  ): Promise<void> {
+    clearError();
+    const previous = teardownSession();
+    render();
+    await previous;
+
+    const activeSession = await createRoomSession(sessionCreateOptions(roomId, roomSecret, {
+      forcedRole,
+      freshHost,
+      isPublic,
+    }));
 
     if (disposed) return;
     session = activeSession;
@@ -263,6 +291,71 @@ export function mountApp(root: HTMLElement): () => void {
     ensureTickTimer();
     render();
     void activeSession.network.connect();
+  }
+
+  async function startBotMatch(difficulty: BotDifficulty): Promise<void> {
+    if (loading) return;
+    loading = true;
+    clearError();
+    lastError = '';
+    inviteCopied = false;
+    selection = { mode: 'idle' };
+    closePanel();
+    let match: BotMatch | null = null;
+    let activeSession: RoomSession | null = null;
+    let createdRoom = false;
+    try {
+      const previous = teardownSession();
+      render();
+      await previous;
+      const roomId = generateRoomId();
+      const roomSecret = generateRoomSecret();
+      match = await createBotMatch(roomId, { difficulty });
+      if (disposed) {
+        match.stop();
+        match = null;
+        return;
+      }
+      createdRoom = true;
+      activeSession = await createRoomSession(sessionCreateOptions(roomId, roomSecret, {
+        forcedRole: 'P1',
+        freshHost: true,
+        isPublic: false,
+        transportFactories: match.transportFactories,
+      }));
+      if (disposed) {
+        match.stop();
+        match = null;
+        return;
+      }
+      session = activeSession;
+      botMatch = match;
+      botDifficulty = difficulty;
+      joinInputDraft = '';
+      ensureTickTimer();
+      render();
+      await match.start(activeSession);
+      if (typeof window !== 'undefined' && session === activeSession) {
+        window.history.replaceState(null, '', window.location.pathname + window.location.search);
+      }
+    } catch (error) {
+      if (match && botMatch === match) {
+        await teardownSession();
+      } else if (match) {
+        match.stop();
+        match = null;
+        if (activeSession && session === activeSession) await teardownSession();
+      } else if (activeSession && session === activeSession) {
+        await teardownSession();
+      }
+      if (createdRoom && session === null && typeof window !== 'undefined') {
+        window.history.replaceState(null, '', window.location.pathname + window.location.search);
+      }
+      setError(classifyErrorCode(error));
+    } finally {
+      loading = false;
+      render();
+    }
   }
 
   async function handleCreateRoom(autoPublish = false): Promise<void> {
@@ -352,6 +445,7 @@ export function mountApp(root: HTMLElement): () => void {
   function refreshDebug(): void {
     const output = dialog.querySelector('pre');
     if (output) output.textContent = buildDiagnostics(panelCtx());
+    if (botDifficulty !== null) return;
     const mqtt = dialog.querySelector<HTMLButtonElement>('[data-action="switch-mqtt"]');
     if (mqtt) mqtt.disabled = session?.transportStatus === 'connected_mqtt' || session?.transportStatus === 'falling_back_mqtt';
   }
@@ -411,6 +505,7 @@ export function mountApp(root: HTMLElement): () => void {
         rpsCountdown: remainingSec(session.rpsDeadlineMs, now),
         attackFx,
         reducedMotion: reducedMotion.matches,
+        botDifficulty,
       });
     }
     const alert = errorBannerText && panel !== 'join'
@@ -433,10 +528,17 @@ export function mountApp(root: HTMLElement): () => void {
     if (!(event.target instanceof Element)) return;
     const el = event.target.closest<HTMLElement | SVGElement>('[data-action]');
     if (!el) return;
-    const { action, shape, move, objectId, slot, roomId } = el.dataset;
+    const { action, shape, move, objectId, slot, roomId, difficulty } = el.dataset;
     switch (action) {
       case 'menu': case 'debug': case 'help': case 'rules': case 'history': case 'leave': case 'invite': case 'join': case 'public':
         return openPanel(action);
+      case 'practice-bot': return openPanel('bot');
+      case 'start-bot': {
+        const picked = BOT_DIFFICULTIES.find((item) => item === difficulty);
+        if (!picked) return;
+        closePanel();
+        return void startBotMatch(picked);
+      }
       case 'close': return closePanel();
       case 'create-room': return void handleCreateRoom(false);
       case 'create-public-room': return void handleCreateRoom(true);

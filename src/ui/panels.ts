@@ -1,3 +1,4 @@
+import { BOT_DIFFICULTIES, type BotDifficulty } from '../bot/bot.ts';
 import type { GameState, PlayerId } from '../game/types.ts';
 import { getHelp } from '../i18n/help.ts';
 import {
@@ -20,7 +21,7 @@ import { renderObjectSvg } from '../svg/sprites.ts';
 import { icon } from './art.ts';
 import { button, escapeHtml, shapes, type Selection } from './views.ts';
 
-export type Panel = 'menu' | 'history' | 'help' | 'rules' | 'debug' | 'leave' | 'invite' | 'join' | 'public';
+export type Panel = 'menu' | 'history' | 'help' | 'rules' | 'debug' | 'leave' | 'invite' | 'join' | 'public' | 'bot';
 
 const PANEL_TITLES: Record<Panel, (locale: Locale) => string> = {
   menu: (loc) => getUiCopy(loc).menu,
@@ -32,6 +33,7 @@ const PANEL_TITLES: Record<Panel, (locale: Locale) => string> = {
   leave: (loc) => getUiCopy(loc).leaveRoom,
   join: (loc) => getMessages(loc).joinRoom,
   public: (loc) => getUiCopy(loc).publicRooms,
+  bot: (loc) => getUiCopy(loc).practiceBot,
 };
 
 export function getPanelTitle(locale: Locale, panel: Panel): string {
@@ -66,6 +68,7 @@ export interface PanelRenderContext {
   publicStatus: LobbyBrowserStatus;
   publicEntries: readonly LobbyEntry[];
   session: PanelSessionInfo | null;
+  isBot?: boolean;
 }
 
 const LOCALE_BADGE: Record<Locale, string> = {
@@ -169,7 +172,7 @@ export function renderDebugContent(ctx: PanelRenderContext): string {
   return `<div class="stack">
       <pre data-testid="diagnostics">${escapeHtml(buildDiagnostics(ctx))}</pre>
       ${button('copy-debug', ui.copyDebug, 'copy')}
-      ${ctx.session ? button('switch-mqtt', msg.switchToMqtt) : ''}
+      ${ctx.session && !ctx.isBot ? button('switch-mqtt', msg.switchToMqtt) : ''}
       <label>WebRTC timeout (ms)
         <input type="number" min="50" step="100" data-field="webrtc-timeout" value="${escapeHtml(ctx.webrtcTimeoutDraft)}">
       </label>
@@ -178,6 +181,33 @@ export function renderDebugContent(ctx: PanelRenderContext): string {
         ${brokerChecks}
         <input data-field="mqtt-brokers" placeholder="Auto (1 pinned per room)" value="${escapeHtml(ctx.mqttBrokersDraft)}">
       </fieldset>
+    </div>`;
+}
+
+const BOT_LABELS: Record<BotDifficulty, 'botEasy' | 'botMedium' | 'botHard'> = {
+  easy: 'botEasy',
+  medium: 'botMedium',
+  hard: 'botHard',
+};
+
+const BOT_DESCRIPTIONS: Record<BotDifficulty, 'botEasyDesc' | 'botMediumDesc' | 'botHardDesc'> = {
+  easy: 'botEasyDesc',
+  medium: 'botMediumDesc',
+  hard: 'botHardDesc',
+};
+
+function renderBotMenu(ctx: PanelRenderContext): string {
+  const ui = getUiCopy(ctx.locale);
+  const choices = BOT_DIFFICULTIES.map((difficulty) => {
+    const label = ui[BOT_LABELS[difficulty]];
+    const desc = ui[BOT_DESCRIPTIONS[difficulty]];
+    return `<button type="button" class="quiet" data-action="start-bot" data-difficulty="${difficulty}" data-testid="bot-${difficulty}-btn">
+      <span>${escapeHtml(label)}</span><small>${escapeHtml(desc)}</small></button>`;
+  }).join('');
+  return `<div class="stack bot-menu">
+      <p>${escapeHtml(ui.practiceBotHint)}</p>
+      <strong>${escapeHtml(ui.botPickDifficulty)}</strong>
+      ${choices}
     </div>`;
 }
 
@@ -222,6 +252,7 @@ export function renderPanelContent(current: Panel, ctx: PanelRenderContext): str
         </form>`;
     case 'invite': return renderInvitation(ctx);
     case 'public': return renderPublicBoard(ctx);
+    case 'bot': return renderBotMenu(ctx);
     case 'leave':
       return `<p>${ui.leaveConfirm}</p><div class="row">${button('close', ui.cancel)}${button('home', ui.leaveRoom, 'leave', 'danger')}</div>`;
     case 'history': {

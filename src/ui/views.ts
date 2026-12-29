@@ -1,3 +1,4 @@
+import type { BotDifficulty } from '../bot/bot.ts';
 import { CASTLE_CHARS, MAX_OBJECTS_PER_PLAYER, type GameState, type ObjectType, type PlayerId, type RpsMove } from '../game/types.ts';
 import { getHelp } from '../i18n/help.ts';
 import { getMessages, getUiCopy, type Locale } from '../i18n/messages.ts';
@@ -37,7 +38,7 @@ export function renderHome(locale: Locale, loading: boolean): string {
     ${lobbyScene()}
     <div class="row home-actions">${loading ? ui.connecting :
       button('create-room', msg.createRoom, 'plus', 'primary') + button('join', msg.joinRoom, 'join')}</div>
-    ${loading ? '' : `<div class="row home-secondary">${button('public', ui.publicRooms, 'link', 'quiet')}${button('help', ui.help, 'help', 'quiet')}</div>`}
+    ${loading ? '' : `<div class="row home-secondary">${button('public', ui.publicRooms, 'link', 'quiet')}${button('practice-bot', ui.practiceBot, 'attack', 'quiet')}${button('help', ui.help, 'help', 'quiet')}</div>`}
   </section>
   <footer class="home-footer">
     ${appVersion ? `<span class="version">${escapeHtml(appVersion)}</span>` : '<span></span>'}
@@ -105,6 +106,7 @@ interface Turn {
   rematch?: RematchStatus;
   attackFx?: AttackFx | null;
   reducedMotion?: boolean;
+  botDifficulty?: BotDifficulty | null;
 }
 
 export function battlefield({ locale, state, role, selection, wobble, portrait, offline, attackFx, reducedMotion }: Turn): string {
@@ -217,11 +219,19 @@ function actionTray(turn: Turn): string {
 }
 
 export function renderMatch(turn: Turn): string {
-  const { state, role, locale } = turn;
+  const { state, role, locale, botDifficulty } = turn;
   const msg = getMessages(locale);
+  const ui = getUiCopy(locale);
+  const botLabel = botDifficulty === 'easy' ? ui.botEasy
+    : botDifficulty === 'medium' ? ui.botMedium
+    : botDifficulty === 'hard' ? ui.botHard
+    : '';
+  const botBadge = botLabel
+    ? `<span class="bot-badge" data-testid="bot-badge">${escapeHtml(ui.botBadge.replace('{difficulty}', botLabel))}</span>`
+    : '';
   return `<header class="bar">
     ${renderLogoSvg()}
-    <strong data-testid="round-badge">${msg.roundLabel.replace('{round}', String(state.round))}</strong>
+    <div class="bar-status"><strong data-testid="round-badge">${msg.roundLabel.replace('{round}', String(state.round))}</strong>${botBadge}</div>
     <nav>${button('history', msg.battleLogHeading, 'history', 'icon-btn')}${button('menu', getUiCopy(locale).menu, 'menu', 'icon-btn')}</nav>
   </header>
   <section class="board" data-testid="battlefield-svg">${battlefield(turn)}</section>

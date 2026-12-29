@@ -163,4 +163,14 @@ export interface UiCopy {
   joinShort: string;
   refresh: string;
   secondsAgo: string;
+  practiceBot: string;
+  practiceBotHint: string;
+  botPickDifficulty: string;
+  botEasy: string;
+  botMedium: string;
+  botHard: string;
+  botEasyDesc: string;
+  botMediumDesc: string;
+  botHardDesc: string;
+  botBadge: string;
 }

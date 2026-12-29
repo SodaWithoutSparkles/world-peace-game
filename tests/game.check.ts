@@ -2758,6 +2758,11 @@ test('public admission selects one guest and accepted rematches survive a discon
   await import('./sync.check.ts');
 });
 
+test('practice bot acts as an in-process second peer over commit-reveal sync', async () => {
+  await import('./bot.check.ts');
+  await import('./botSession.check.ts');
+});
+
 // ---------------------------------------------------------------------------
 // Runner
 // ---------------------------------------------------------------------------

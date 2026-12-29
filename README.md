@@ -23,6 +23,7 @@ Play Now: [網頁版 | Web](https://world-peace-game.pages.dev/)
 - **P2P 連線與自動備援**：優先嘗試 WebRTC 直連（Trystero），逾時自動切換至 AES-256-GCM 加密的 MQTT (WSS)。
 - **連結與 QR 碼邀請**：房間密鑰只放在 URL hash（`#room=...&k=...`），不會傳給伺服器。
 - **多語言支援**：繁體中文、简体中文、English。
+- **離線練習**：可與電腦對戰，提供簡單、中等、困難三種難度，無需連線。
 
 ## 本地開發
 
@@ -68,6 +69,7 @@ A browser-based, two-player pen-and-paper duel with peer-to-peer multiplayer —
 - WebRTC P2P (Trystero) with automatic fallback to AES-256-GCM encrypted MQTT (WSS).
 - Shareable invite URL & QR code with room secret stored only in the URL hash (`#room=...&k=...`).
 - Traditional Chinese, Simplified Chinese, and English.
+- Offline practice against a bot with three difficulty levels (easy, medium, hard).
 
 ### Development
 
